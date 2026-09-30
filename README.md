@@ -120,18 +120,21 @@ pnpm dsh plugin --profile web remove dsh-mcmp   # 卸载
 
 ## 文件说明
 
-仓库根目录就是插件包本体。发到 npm 的内容是 `lib/` + `cordis.patch.yml` + `package.json`,`tests/` 不随包发布。
+仓库根目录就是插件包本体。发到 npm 的内容是 `lib/`、`locale/`、`cordis.patch.yml`、`icon.svg` 和 `package.json`,`tests/` 不随包发布。
 
 | 文件 | 内容 |
 | --- | --- |
-| `package.json` | 包清单:`dsh.bundle` 与 `dsh.client` 声明、`exports` 入口(`.` 给 Host,`./client` 给面板 bundle) |
+| `package.json` | 包清单:`dsh.bundle` 与 `dsh.client` 声明、`exports` 入口(`.` 给 Host,`./client` 给面板 bundle,`./locale/*.json` 给展示元信息) |
 | `cordis.patch.yml` | bundle 补丁,安装时自动插入插件行(`insert: mcmp`) |
 | `ARCHITECTURE.md` | 流程架构设计书:中控台两个模块、五阶段、评级与回滚机制、教训和索引的约束 |
 | `PROMPTS.md` | 提示词模板:执行 Agent、扫描验证模块、评审决策模块 |
 | `lib/index.js` | 入口模块:输入框内检测、模型选择、题目检测、识图探测、参数解析、`/mcmp-api` 面板路由 |
 | `lib/pipeline.js` | 主循环:阶段元数据与提示词构造、扫描与评审调度、回滚与锁定、断点续跑、进度快照、中止与重置 |
 | `lib/client.js` | 浮窗面板:轮询、显示与交互 |
+| `locale/en.json`、`locale/zh.json` | 插件列表里的标题与描述,按界面语言取用 |
+| `icon.svg` | 插件列表卡片的图标 |
 | `tests/smoke.mjs` | 冒烟测试:伪造 Cordis ctx 驱动插件,覆盖启动、扫描评审、回滚与强制锁定、P3 定点修改、失败重试、断点续跑、中止、兜底、`--from`、识图探测、`--model`。`node tests/smoke.mjs` |
+| `tests/meta-check.mjs` | 展示元信息自检:校验 locale 子路径可解析、标题描述齐全、图标存在且不超过 256 KiB。`node tests/meta-check.mjs` |
 
 ## License
 
