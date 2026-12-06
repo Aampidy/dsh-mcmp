@@ -41,6 +41,9 @@ check('Web 客户端声明完整', () => {
   if (!Array.isArray(pkg.dsh.client.inject) || !pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-layout')) {
     throw new Error('需要注入 @deepseek-ai/dsh-client-ui-layout(shell.overlay 的声明方)')
   }
+  if (!pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-plugin-manager')) {
+    throw new Error('需要注入 @deepseek-ai/dsh-client-ui-plugin-manager(插件页配置槽的声明方)')
+  }
 })
 check('exports 暴露入口、客户端、locale 与 package.json', () => {
   for (const key of ['.', './client', './package.json', './locale/*.json']) {

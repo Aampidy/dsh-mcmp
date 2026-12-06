@@ -1,6 +1,6 @@
 # 提示词契约
 
-> 对齐 dsh-mcmp 3.2.1。完整提示词文本由 `lib/pipeline.js` 的 `buildExecPrompt` / `buildScanPrompt` / `buildReviewPrompt` / `buildFinalizePrompt` 生成;本文件只固定角色边界、上报格式和机器可读协议,避免文档与代码各写一份后漂移。
+> 对齐 dsh-mcmp 3.4.0。完整提示词文本由 `lib/pipeline.js` 的 `buildExecPrompt` / `buildScanPrompt` / `buildReviewPrompt` / `buildFinalizePrompt` 生成;本文件只固定角色边界、上报格式和机器可读协议,避免文档与代码各写一份后漂移。
 
 ## 1. 执行 Agent 提示词组装顺序
 
@@ -86,3 +86,30 @@ P3 定点修改:
 - 角色、约束、协议、六维度、视觉流程改动必须同步本文件和 `lib/pipeline.js`。
 - 单纯调整措辞或阶段任务细节,以 `lib/pipeline.js` 为准,不必重复写进文档。
 - 新增子阶段或改变阶段顺序,同时更新 `STAGES`、`ARCHITECTURE.md` 的阶段表和进度文件兼容说明。
+
+## 9. 对话入口提示词
+
+这部分由 `lib/index.js` 注册,不属于流水线子智能体提示词。
+
+**系统提示段**(`systemPrompt.section`,名称 `mcmp-pipeline`):
+
+- 用户上传赛题文件或粘贴完整赛题,并明确要求完成、建模或写论文时,直接调用 `mcmp_start`;不要自己解题、写论文或先复述题目。
+- 只上传了赛题、没有明确要求开始时,先用一句话询问是否启动,同意后再启动。
+- 插件页关闭「上传赛题后自动启动」时,即使明确要求也先询问,用户确认后再启动;直接发 `/loopbegin` 不受影响。
+- `mcmp_start` 不带参数时自动取最近用户消息中的赛题文件或长文本。
+- 启动后立即返回,进度在右下角浮窗;中止 `/loopabort`,重置 `/loopreset`。
+- `/loopbegin` 没有被命令执行,说明插件未生效;不要自己跑流水线,提示用户检查插件。
+
+**工具契约**(`mcmp_start`):
+
+| 参数 | 说明 |
+|---|---|
+| `path` | 赛题文件路径,绝对或相对当前工作区;省略时自动取上传文件 |
+| `problem` | 赛题原文;`path` 存在时忽略 |
+| `fresh` | 忽略已有进度 |
+| `rollback_limit` | 单阶段回滚上限,1~99 |
+| `model` | 子任务模型,`提供商/模型` |
+
+**赛题优先级**:命令附件 → 从最近一条用户消息往前找,优先该条消息里的上传文件,其次该条消息里的长文本。多个文件时第一份是赛题原文,其余作为赛题附件写入子阶段提示词。
+
+**插件页配置**:`rollbackLimit`(默认 10)、`autoStart`(默认开)、`provider` + `model`。工具参数和 `--model` / `--rollback-limit` 优先;配置模型留空时跟随当前对话选择。

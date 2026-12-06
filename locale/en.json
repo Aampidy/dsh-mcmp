@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Math Modeling Paper Pipeline",
-    "description": "Runs the full pipeline for a math-modeling competition paper: paste the problem, send /loopbegin, and a supervisor plus five stages (22 substages) draft, verify and typeset the paper. Always ends with Final_Paper.md."
+    "description": "Runs the full pipeline for a math-modeling competition paper: upload or paste the problem and use mcmp_start (or /loopbegin); configure the rollback limit, auto-start, and subagent model on the plugin page. A supervisor plus five stages (22 substages) draft, verify and typeset the paper. Always ends with Final_Paper.md."
   }
 }

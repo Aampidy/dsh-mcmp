@@ -1,12 +1,12 @@
 # 数学建模竞赛论文流水线——架构
 
-> 对齐 dsh-mcmp 3.2.1 / DeepSeek Harness 0.2.2-rc.5
+> 对齐 dsh-mcmp 3.4.0 / DeepSeek Harness 0.2.2-rc.5
 >
-> 核心:索引 + 中控台双重质疑 + 阶段级回滚 + 教训持久化 + 兜底定稿
+> 核心:上传赛题直接启动 + 插件页配置 + 索引 + 中控台双重质疑 + 阶段级回滚 + 教训持久化 + 兜底定稿
 
 ## 1. 目标与边界
 
-用户粘贴赛题后发送 `/loopbegin`,由子智能体完成五个阶段、22 个子阶段,最终在工作区生成可直接提交的 `Final_Paper.md`。
+用户上传或粘贴赛题后,可以直接说“帮我做”,由 agent 调用 `mcmp_start` 启动;也可以发 `/loopbegin`。子智能体完成五个阶段、22 个子阶段,最终在工作区生成可直接提交的 `Final_Paper.md`。
 
 - **宿主只做编排**:解析参数、启动子智能体、读取 `_report.yaml`、维护进度、执行回滚调度与兜底定稿。
 - **产出由子智能体写**:论文正文、图表、代码、索引、教训全部落在工作区文件里,宿主不代写论文内容。
@@ -14,7 +14,7 @@
 - **防崩溃优先**:执行失败重试、阶段回滚上限、强制锁定、兜底定稿,尽量保证论文最终出得来。
 - **断点可续**:进度写在工作区 `.mcmp-progress.json`,与会话日志解耦。
 
-宿主依赖:`commands`、`subagents`;可选 `fs`、`webServer`、`systemPrompt`、`workingDirectory`、`sandboxPolicy`、`agentDefaultModel`。
+宿主依赖:`commands`、`subagents`;可选 `tools`、`attachments`、`fs`、`webServer`、`systemPrompt`、`workingDirectory`、`sandboxPolicy`、`agentDefaultModel`、`configEditor`、`connection`。
 
 ## 2. 五阶段 × 22 子阶段
 
@@ -129,9 +129,18 @@ issues:
 
 | 模块 | 职责 |
 |---|---|
-| `lib/index.js` | 注册 `/loopbegin`、`/loopabort`、`/loopreset`、`/loopstatus`;解析参数与赛题;选择子任务模型;只读模式拦截;注册 `/mcmp-api` |
+| `lib/index.js` | 注册 `/loopbegin`、`/loopabort`、`/loopreset`、`/loopstatus` 与 `mcmp_start` 工具;解析参数与赛题(上传文件优先);选择子任务模型;只读模式拦截;插件页配置的读写;注册 `/mcmp-api` |
 | `lib/pipeline.js` | 五阶段数据与提示词;启动子智能体;扫描/评审调度;回滚与锁定;进度文件;失败重试;兜底定稿;`Final_Paper.md` 校验 |
-| `lib/client.js` | `shell.overlay` 浮窗;轮询 `/mcmp-api/state`;中止/重置 |
+| `lib/client.js` | `shell.overlay` 浮窗;插件页配置表单;轮询 `/mcmp-api/state`;中止/重置 |
+
+**启动入口**
+
+| 入口 | 触发 | 赛题来源 |
+|---|---|---|
+| `mcmp_start` 工具 | agent 在对话中调用,通常不带参数 | 最近用户消息中的上传文件;没有文件时取长文本 |
+| `/loopbegin` | 用户发送斜杠命令 | 命令附件;否则同工具 |
+
+工具参数:`path`(赛题文件)、`problem`(赛题原文)、`fresh`、`rollback_limit`、`model`。参数省略时自动取赛题,通常不需要 agent 传值。
 
 **启动参数**
 
@@ -140,13 +149,35 @@ issues:
 | `--from 题目文件` | 从文件读赛题(相对路径按工作区解析) |
 | `--fresh` | 忽略工作区进度,从头跑 |
 | `--model 提供商/模型` | 显式指定子任务模型;也可 `--provider` + `--model` |
-| `--rollback-limit=N` | 单阶段回滚上限,1~99,默认 10 |
+| `--rollback-limit=N` | 单阶段回滚上限,1~99,默认取插件页配置(初始 10) |
+
+**插件页配置**
+
+插件页的 `plugins.bundle.config` 槽(键为包名 `dsh-mcmp`)渲染一份默认值表单,数据走 `/mcmp-api/config`:
+
+| 字段 | 默认 | 生效方式 |
+|---|---|---|
+| `rollbackLimit` | 10 | `--rollback-limit` / 工具参数优先 |
+| `autoStart` | true | 控制系统提示与工具描述:关闭后 agent 先询问再启动;直接发 `/loopbegin` 不受影响 |
+| `provider` + `model` | 空 | 子任务默认模型;`--model` 优先;留空跟随当前对话选择 |
+
+- GET 返回规范化后的配置、`canSave` 和 `running`;POST 校验后调用 `ctx.configEditor.edit(ctx.fiber.entry, ...)` 写入当前 profile 的插件行。
+- 写入是完整配置覆盖,保留行内其他字段;保存后插件重载,因此流水线运行中返回 409,拒绝保存。
+- 配置模型不带推理强度;需要推理强度时仍由当前对话选择提供。
+- 没有 `configEditor` 或找不到当前行时,`canSave=false`,页面禁用保存。
+
+**赛题文件解析**
+
+- 上传文件在用户消息里是 `file` 内容块,宿主直接读结构化块,不解析模型可见的 `[File "..."]` 文本。
+- `attachments.fileHostPath()` 给出宿主只读路径,再用 `fs.processPathFromHostPath()` 映射到子智能体的执行环境。
+- 多个文件按顺序作为赛题与附件;第一份是赛题原文,其余是赛题附件,都会写进子阶段提示词。
+- 附件服务不可用时明确报错,提示改用 `/loopbegin --from`。
 
 **子智能体调用**
 
 - 使用 `subagents.startActivation`,直接传 `provider`、`label`、`prompt`、`parent`、`signal`、`delivery: 'caller'`;需要时带 `agentOptions`。
 - provider 从 `spawn` / `fork` 中探测;都没有时启动即报错。
-- 子任务模型默认跟随父对话当前选择(含推理强度);读不到时不传 `agentOptions`,继承父会话路由。
+- 子任务模型优先级:`--model` / 工具 `model` → 插件页配置 → 父对话当前选择(含推理强度);都没有时不传 `agentOptions`,继承父会话路由。
 - 子智能体结果只回传本流水线,不向父会话投递完成通知。
 
 **聊天区卡片**
@@ -160,7 +191,7 @@ issues:
 **进度与沙箱**
 
 - `writeProgress` / `clearProgress` / `txLog` 会把当前会话的 `sandboxPolicy` 传给宿主 fs;没有策略时使用部署默认值。
-- 会话为 `read-only` 时 `/loopbegin` 直接拒绝,提示切到 `workspace-write` / `danger-full-access`。
+- 会话为 `read-only` 时 `mcmp_start` / `/loopbegin` 直接拒绝,提示切到 `workspace-write` / `danger-full-access`。
 - 进度按工作区共享,不按会话隔离。
 
 **失败与中止**
@@ -171,6 +202,9 @@ issues:
 
 ## 7. 已知限制
 
+- 自动启动依赖 agent 能调用 `mcmp_start`;工具被限制时仍可用 `/loopbegin`。
+- 上传文件依赖 `attachments` 服务;图片附件不会自动 OCR 成赛题文本。
+- 插件页保存配置会重载插件,流水线运行中拒绝保存;配置模型不含推理强度。
 - 回滚计数和 `FORCED_FINAL` 锁定不跨进程重启持久化;重启后计数归零。
 - 断点按工作区共享;两个会话同时跑同一工作区会互相覆盖进度文件。
 - 子智能体 provider 只识别 `spawn` / `fork`;重命名 provider 的部署需调整代码。

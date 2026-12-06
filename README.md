@@ -1,6 +1,6 @@
 # dsh-mcmp
 
-DeepSeek Harness 的 Cordis 插件,做全国大学生数学建模竞赛的论文流水线:粘贴赛题,再发一条 `/loopbegin`,后面的活它自己跑——中控台加五个阶段(初始化 → EDA → 建模 → 撰写 → 排版),一共 22 个子阶段,全部由子智能体执行。每个子阶段跑完先自检,再由中控台扫描验证或评审决策,问题按 P0-P3 分级,该回滚的回滚、该定点改的定点改。进度在右下角浮窗里看。
+DeepSeek Harness 的 Cordis 插件,做全国大学生数学建模竞赛的论文流水线:上传或粘贴赛题,说一句“帮我做”,后面的活它自己跑——中控台加五个阶段(初始化 → EDA → 建模 → 撰写 → 排版),一共 22 个子阶段,全部由子智能体执行。每个子阶段跑完先自检,再由中控台扫描验证或评审决策,问题按 P0-P3 分级,该回滚的回滚、该定点改的定点改。进度在右下角浮窗里看。
 
 **不管跑成什么样,最后都会尝试落一份完整的 Markdown 论文:`Final_Paper.md`。**
 
@@ -19,7 +19,7 @@ DeepSeek Harness 的 Cordis 插件,做全国大学生数学建模竞赛的论文
 3. 包名填 `dsh-mcmp`,本地开发则填仓库的绝对路径;
 4. 安装完成后确认 bundle 已启用;如果提示需要重启,重启应用。
 
-验证:Plugins 列表里能看到「数学建模竞赛论文流水线」;在会话里发 `/loopstatus` 有返回;浏览器打开当前 DSH Web 地址下的 `/mcmp-api/state`(本机常为 `http://127.0.0.1:2047/mcmp-api/state`)返回 JSON。
+验证:Plugins 列表里能看到「数学建模竞赛论文流水线」;在会话里发 `/loopstatus` 有返回;浏览器打开当前 DSH 地址下的 `/mcmp-api/state`(例如 `http://127.0.0.1:8213/mcmp-api/state`,端口以实际运行地址为准)返回 JSON。
 
 ### CLI(web profile)
 
@@ -51,24 +51,43 @@ dsh plugin --profile web add link:D:\WorkProjects\dsh-plugins\dsh-mcmp
 
 ## 用法
 
-1. 把赛题完整粘进对话框发出去;
-2. 再发一条 `/loopbegin`;
+DSH 对话框自带文件上传。推荐流程:
+
+1. 上传赛题文件(可以多个,例如题目 PDF + 数据表),在对话框说“这是一个建模大赛题目,请帮我做”;
+2. agent 判断后直接调用 `mcmp_start` 启动流水线;如果你只上传了文件、没有明确说要开始,它会先问一句;
 3. 看右下角浮窗(阶段打点、中控台、回滚、日志、产出文件)和聊天区的工作流卡片。
+
+也可以不依赖 agent:粘贴赛题后发 `/loopbegin`,或先上传文件再发 `/loopbegin`。命令会直接接收当前输入框里的附件,不必再写 `--from`。
 
 `/loopbegin` 可以带参数:
 
 | 参数 | 作用 |
 |---|---|
-| `--rollback-limit=N` | 同一阶段回滚上限,默认 10,可填 1~99;到顶就强制锁定 |
+| `--rollback-limit=N` | 同一阶段回滚上限,默认 10(可在插件页改),可填 1~99;到顶就强制锁定 |
 | `--from 题目.txt` | 从文件读赛题,文件名带空格或中文都行,也支持 `--from=题目.txt` |
 | `--fresh` | 忽略工作区进度,从头重跑 |
 | `--model 提供商/模型` | 显式指定子任务模型,也可拆成 `--provider` 和 `--model` |
 
-一般不需要 `--model`:子任务默认跟随你在对话右下角选的模型,每次启动时读一次当前选择;读不到就不传模型参数,由子智能体继承父会话路由。
+子任务模型优先级:`--model` / 工具参数 > 插件页配置 > 当前对话选择;都没有就不传模型参数,由子智能体继承父会话路由。
+
+`mcmp_start` 工具通常不需要参数:它会自动取最近一条用户消息里的赛题文件或长文本。需要覆盖时可用 `path`(赛题文件路径)、`problem`(赛题原文)、`fresh`、`rollback_limit`、`model`,含义与上表相同。
 
 辅助命令:`/loopstatus` 看进度,`/loopabort` 中止(已产出的成果都留着),`/loopreset` 清空工作区进度,下次 `/loopbegin` 从头开始。浮窗上的「重置(全新开始)」和 `/loopreset` 是一回事。
 
-`/loopbegin` 必须作为斜杠命令发送,由 DSH 的命令系统执行,不会进入模型;消息正文里出现 `/loopbegin` 不会触发。
+`/loopbegin` 必须作为斜杠命令发送,由 DSH 的命令系统执行,不会进入模型;消息正文里出现 `/loopbegin` 不会触发。`mcmp_start` 则由 agent 在对话中调用。
+
+## 插件页配置
+
+在 **Plugins → 数学建模竞赛论文流水线** 的页面里可以直接改默认值,不用记命令参数:
+
+| 字段 | 默认 | 作用 |
+|---|---|---|
+| 同一阶段回滚上限 | 10 | 1~99;`--rollback-limit` 会覆盖 |
+| 上传赛题后自动启动 | 开 | 关闭后 agent 先问一句再启动;直接发 `/loopbegin` 仍会立即启动 |
+| 子任务提供商 | 空 | 留空则跟随当前对话的模型选择 |
+| 子任务模型 | 空 | 与提供商同时填写;`--model` 会覆盖 |
+
+保存会重载一次插件,所以流水线运行中不允许保存;先中止或等它跑完。配置写在当前 profile 的插件行里,重启后仍在。
 
 ## 流水线
 
@@ -121,7 +140,7 @@ dsh plugin --profile web add link:D:\WorkProjects\dsh-plugins\dsh-mcmp
 
 ## 架构
 
-`/loopbegin` → `lib/index.js`(命令、参数、赛题、模型选择、`/mcmp-api`)→ `lib/pipeline.js`(五阶段、中控台、回滚、进度、兜底)→ `lib/client.js`(浮窗)。
+`mcmp_start` 工具 / `/loopbegin` → `lib/index.js`(工具、命令、参数、赛题、模型选择、插件页配置、`/mcmp-api`)→ `lib/pipeline.js`(五阶段、中控台、回滚、进度、兜底)→ `lib/client.js`(浮窗、插件页配置表单)。
 
 完整设计见 `ARCHITECTURE.md`;提示词契约见 `PROMPTS.md`。
 
@@ -135,17 +154,20 @@ dsh plugin --profile web add link:D:\WorkProjects\dsh-plugins\dsh-mcmp
 | `cordis.patch.yml` | bundle 补丁,安装时自动插入插件行(`insert: mcmp`) |
 | `ARCHITECTURE.md` | 流程架构:五阶段、中控台、评级与回滚、文件状态、宿主实现与限制 |
 | `PROMPTS.md` | 提示词契约:组装顺序、六维度、上报/回复协议、兜底定稿要求 |
-| `lib/index.js` | 入口模块:斜杠命令、参数解析、赛题提取、模型选择、`/mcmp-api` 面板路由 |
+| `lib/index.js` | 入口模块:斜杠命令、`mcmp_start` 工具、参数解析、赛题提取(上传文件优先)、模型选择、插件页配置的读写、`/mcmp-api` 面板路由 |
 | `lib/pipeline.js` | 主循环:阶段元数据与提示词构造、扫描与评审调度、回滚与锁定、工作区进度、进度快照、中止与重置 |
-| `lib/client.js` | 浮窗面板:轮询、显示与交互 |
+| `lib/client.js` | 浮窗面板与插件页配置表单:轮询、显示与交互 |
 | `locale/en.json`、`locale/zh.json` | 插件列表里的标题与描述,按界面语言取用 |
 | `icon.svg` | 插件列表卡片的图标 |
-| `tests/smoke.mjs` | 冒烟测试:伪造 Cordis ctx 按当前 DSH 接口(会话走 `deriveMessages()`、子智能体走 `startActivation`)驱动插件,覆盖启动与事件合法性、扫描评审、回滚与强制锁定、P3 定点修改、失败重试、工作区断点续跑与 `--fresh`、重置、中止、兜底定稿、论文落盘校验、`--from`、赛题提取、模型路由、只读拦截、沙箱策略、API 路由。`node tests/smoke.mjs` |
+| `tests/smoke.mjs` | 冒烟测试:伪造 Cordis ctx 按当前 DSH 接口(会话走 `deriveMessages()`、子智能体走 `startActivation`)驱动插件,覆盖启动与事件合法性、扫描评审、回滚与强制锁定、P3 定点修改、失败重试、工作区断点续跑与 `--fresh`、重置、中止、兜底定稿、论文落盘校验、`--from`、赛题提取、上传文件与 `mcmp_start`、插件页配置、模型路由、只读拦截、沙箱策略、API 路由。`node tests/smoke.mjs` |
 | `tests/meta-check.mjs` | 展示与打包元信息自检:locale 字段、图标、bundle 补丁、`engines.dsh`、`exports` 与发布文件清单。`node tests/meta-check.mjs` |
 
 ## 已知限制
 
-- 只认 `/loopbegin` 斜杠命令;在消息正文里提一句 `/loopbegin` 不会触发。
+- 自动启动依赖 agent 能调用 `mcmp_start`;如果会话限制了工具,仍可用 `/loopbegin`。
+- 上传文件通过 DSH 附件服务解析为只读路径;附件服务不可用时,请用 `/loopbegin --from`。
+- 上传的图片附件不会自动识别成赛题文本;截图题请先转成文字、PDF 或 Office 文件。
+- 插件页保存配置会重载一次插件;流水线运行中会拒绝保存。配置的子任务模型不带推理强度。
 - 子智能体需要 `spawn` 或 `fork` 提供方;两者都没有时 `/loopbegin` 会直接报错。
 - 回滚计数与 `FORCED_FINAL` 锁定不跨应用重启持久化,重启后计数从 0 开始。
 - 断点进度按工作区共享,不按会话隔离;两个会话同时跑同一工作区会互相覆盖进度文件。

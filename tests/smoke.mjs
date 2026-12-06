@@ -22,6 +22,16 @@ function check(name, cond, extra) {
 
 const PROBLEM = '赛题:生产过程中的决策问题。某企业生产畅销电子产品,需要购买零配件并装配为成品,这是2024年全国大学生数学建模竞赛的B题,需要完成四个子问题的建模与求解。'
 const PROBLEM_MESSAGE = { role: 'user', content: [{ type: 'text', text: PROBLEM }] }
+const uploadBlock = (name, seed = '1234567890abcdef') => ({
+  type: 'file',
+  attachment: { attachmentId: 'sha256:' + seed, name, bytes: 2048 },
+})
+const UPLOAD_BLOCK = uploadBlock('2024国赛B题.pdf')
+const UPLOAD_MESSAGE = {
+  role: 'user',
+  source: { kind: 'user' },
+  content: [{ type: 'text', text: '这是一个建模大赛题目请帮我做' }, UPLOAD_BLOCK],
+}
 const ALLOWED_EVENTS = new Set([
   'tool-workflow/run-start',
   'tool-workflow/agent-start',
@@ -29,8 +39,8 @@ const ALLOWED_EVENTS = new Set([
   'tool-workflow/run-end',
 ])
 
-function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers = ['spawn'], behavior, defaultModel, reportContent = null, retryMs = [1, 1, 1], sandboxPolicy, sandboxMode = 'workspace-write', finalPaperMissing = false, noFs = false, denyProgressClear = false } = {}) {
-  const calls = { commands: [], routes: [], sections: [], listeners: [], appends: [], fsWrites: [], fsDeletes: [], fsDeletePolicies: [], sandboxResolves: 0 }
+function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers = ['spawn'], behavior, defaultModel, reportContent = null, retryMs = [1, 1, 1], sandboxPolicy, sandboxMode = 'workspace-write', finalPaperMissing = false, noFs = false, denyProgressClear = false, noAttachments = false, noTools = false, config, noConfigEditor = false, noFiber = false } = {}) {
+  const calls = { commands: [], routes: [], sections: [], listeners: [], appends: [], fsWrites: [], fsDeletes: [], fsDeletePolicies: [], sandboxResolves: 0, tools: [], configEdits: [] }
   const requests = []
   const signals = []
   const files = new Map()
@@ -120,7 +130,18 @@ function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers 
         case 'systemPrompt': return { section(section) { calls.sections.push(section); return () => {} } }
         case 'webServer': return { register(route) { calls.routes.push(route); return () => {} } }
         case 'fs': return noFs ? undefined : fs
+        case 'tools': return noTools ? undefined : { register(definition) { calls.tools.push(definition); return () => {} } }
+        case 'attachments': return noAttachments ? undefined : {
+          fileHostPath(ref) { return 'C:\\uploads\\' + ref.name },
+        }
         case 'agentDefaultModel': return defaultModel === undefined ? undefined : { currentSelection: () => defaultModel }
+        case 'configEditor': return noConfigEditor ? undefined : {
+          async edit(entry, change) {
+            const next = change({ ...(config || {}) }, {})
+            calls.configEdits.push({ entry, next })
+            return undefined
+          },
+        }
         case 'sandboxPolicy': return sandboxPolicy === undefined ? undefined : {
           resolve(request = {}) {
             calls.sandboxResolves += 1
@@ -133,12 +154,14 @@ function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers 
     },
     effect(fn) { fn() },
     on(name, fn) { calls.listeners.push({ name, fn }) },
+    fiber: noFiber ? undefined : { entry: { id: 'mcmp' } },
   }
-  apply(ctx)
+  apply(ctx, config)
 
   const byName = (n) => calls.commands.find((c) => c.name === n)
   return {
     calls, session, agent, byName,
+    tool: (n) => calls.tools.find((t) => t.name === n),
     requests: () => requests,
     signals: () => signals,
     files, wsDir, progressPath,
@@ -189,18 +212,26 @@ const allPass = (i, req) => {
   return { text: 'x', stopReason: 'completed' }
 }
 
-function start(h, rawInput) {
-  return h.byName('loopbegin').handler({ agent: h.agent, rawInput })
+function start(h, rawInput, attachments) {
+  return h.byName('loopbegin').handler({ agent: h.agent, rawInput, attachments })
 }
 
-async function api(h, method, url) {
+async function api(h, method, url, payload) {
   const route = h.calls.routes[0]
   if (!route) throw new Error('没有注册 /mcmp-api 路由')
   let status = 0
   let raw = ''
-  await route.handler({ method, url }, { writeHead(code) { status = code }, end(body) { raw = body } })
+  const req = { method, url }
+  if (payload !== undefined) {
+    req[Symbol.asyncIterator] = async function* () { yield Buffer.from(JSON.stringify(payload)) }
+  }
+  await route.handler(req, {
+    writeHead(code) { status = code },
+    setHeader() {},
+    end(body) { raw = body },
+  })
   let body = null
-  try { body = raw ? JSON.parse(raw) : null } catch (err) { /* 非 JSON 响应 */ }
+  try { body = raw ? JSON.parse(String(raw)) : null } catch (err) { /* 非 JSON 响应 */ }
   return { status, body, raw }
 }
 
@@ -688,6 +719,210 @@ console.log('== T29 进度文件清不掉时重置失败并保留状态 ==')
   const snap = await api(h, 'GET', '/mcmp-api/state')
   check('T29 状态保留,便于切到可写后重试', snap.body.status === 'completed', snap.body.status)
   check('T29 进度文件仍在', h.files.has(h.progressPath))
+}
+
+console.log('== T30 注册 mcmp_start 与上传赛题提示 ==')
+{
+  const h = makeHarness({})
+  check('T30 注册 mcmp_start 工具', h.tool('mcmp_start') !== undefined)
+  const text = h.calls.sections[0].text
+  check('T30 提示上传后自动启动并先询问', text.includes('mcmp_start') && text.includes('上传') && text.includes('询问'), text)
+}
+
+function runTool(h, args = {}) {
+  const tool = h.tool('mcmp_start')
+  if (!tool) throw new Error('没有注册 mcmp_start')
+  return tool.execute(args, { agent: h.agent, signal: new AbortController().signal })
+}
+
+console.log('== T31 工具自动取上传文件启动 ==')
+{
+  const h = makeHarness({ messages: [UPLOAD_MESSAGE], behavior: allPass })
+  const mark = h.calls.appends.length
+  const r = await runTool(h, {})
+  check('T31 工具启动成功', r && typeof r.text === 'string' && r.text.includes('已启动'), JSON.stringify(r))
+  await waitUntil(() => h.requests().length > 0)
+  const prompt = h.requests()[0].prompt[0].text
+  check('T31 赛题使用上传文件路径', prompt.includes('赛题原文文件: C:\\uploads\\2024国赛B题.pdf'), prompt.split('\n').find((l) => l.includes('赛题原文文件')))
+  check('T31 不把用户指令当赛题', !prompt.includes('这是一个建模大赛题目请帮我做'))
+  await settle(h, mark)
+}
+
+console.log('== T32 多个上传文件都进入赛题依据 ==')
+{
+  const message = {
+    role: 'user',
+    source: { kind: 'user' },
+    content: [
+      { type: 'text', text: '题目和附件都在这里,帮我做' },
+      uploadBlock('题目.pdf', 'aaaaaaaaaaaaaaaa'),
+      uploadBlock('数据.xlsx', 'bbbbbbbbbbbbbbbb'),
+    ],
+  }
+  const h = makeHarness({ messages: [message], behavior: allPass })
+  const mark = h.calls.appends.length
+  await runTool(h, {})
+  await waitUntil(() => h.requests().length > 0)
+  const prompt = h.requests()[0].prompt[0].text
+  check('T32 第一个文件作为赛题', prompt.includes('赛题原文文件: C:\\uploads\\题目.pdf'))
+  check('T32 其余文件作为附件', prompt.includes('赛题附件: C:\\uploads\\数据.xlsx'))
+  await settle(h, mark)
+}
+
+console.log('== T33 工具也可直接使用对话中的赛题文本 ==')
+{
+  const h = makeHarness({ messages: [PROBLEM_MESSAGE], behavior: allPass })
+  const mark = h.calls.appends.length
+  await runTool(h, {})
+  await waitUntil(() => h.requests().length > 0)
+  const prompt = h.requests()[0].prompt[0].text
+  check('T33 文本赛题被嵌入', prompt.includes('生产过程中的决策问题'))
+  await settle(h, mark)
+}
+
+console.log('== T34 没有赛题时工具报错且不启动 ==')
+{
+  const h = makeHarness({ messages: [{ role: 'user', content: [{ type: 'text', text: '你好' }] }] })
+  let error
+  try { await runTool(h, {}) } catch (err) { error = err }
+  check('T34 报错提示上传或粘贴赛题', error && error.message.includes('未能从对话中提取到赛题'), error && error.message)
+  check('T34 没有启动子任务', h.requests().length === 0)
+}
+
+console.log('== T35 /loopbegin 支持随命令上传赛题文件 ==')
+{
+  const h = makeHarness({ messages: [{ role: 'user', content: [{ type: 'text', text: '只有一句说明' }] }], behavior: allPass })
+  const mark = h.calls.appends.length
+  const r = await start(h, '/loopbegin', [UPLOAD_BLOCK])
+  check('T35 命令启动成功', r && r.kind === 'success', r && r.text)
+  await waitUntil(() => h.requests().length > 0)
+  const prompt = h.requests()[0].prompt[0].text
+  check('T35 命令附件作为赛题', prompt.includes('赛题原文文件: C:\\uploads\\2024国赛B题.pdf'))
+  await settle(h, mark)
+}
+
+console.log('== T36 工具显式参数:路径、fresh、回滚上限、模型 ==')
+{
+  const h = makeHarness({ behavior: allPass })
+  const mark = h.calls.appends.length
+  const r = await runTool(h, { path: '题目.txt', fresh: true, rollback_limit: 2, model: 'glm-vision/glm-4.7-Flash' })
+  check('T36 工具启动成功', r && r.text.includes('全新运行'), JSON.stringify(r))
+  await waitUntil(() => h.requests().length > 0)
+  check('T36 相对路径按工作区解析', h.requests()[0].prompt[0].text.includes('赛题原文文件: C:\\ws\\demo/题目.txt'))
+  check('T36 模型参数生效', h.requests()[0].agentOptions.provider === 'glm-vision' && h.requests()[0].agentOptions.model === 'glm-4.7-Flash', JSON.stringify(h.requests()[0].agentOptions))
+  await settle(h, mark)
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T36 回滚上限参数生效', snap.body.supervisor.rollbackLimit === 2, JSON.stringify(snap.body.supervisor))
+}
+
+console.log('== T37 缺少附件服务时明确报错 ==')
+{
+  const h = makeHarness({ messages: [UPLOAD_MESSAGE], noAttachments: true })
+  let error
+  try { await runTool(h, {}) } catch (err) { error = err }
+  check('T37 报错无法定位上传文件', error && error.message.includes('无法定位上传文件'), error && error.message)
+  check('T37 不启动子任务', h.requests().length === 0)
+}
+
+console.log('== T38 没有 tools 服务时退回 /loopbegin 提示 ==')
+{
+  const h = makeHarness({ noTools: true })
+  check('T38 不注册 mcmp_start', h.tool('mcmp_start') === undefined)
+  const text = h.calls.sections[0].text
+  check('T38 提示改用 /loopbegin', text.includes('/loopbegin') && !text.includes('mcmp_start'), text)
+}
+
+console.log('== T39 插件页配置:读取、保存与校验 ==')
+{
+  const h = makeHarness({ config: { rollbackLimit: 7, autoStart: false, provider: 'glm-vision', model: 'glm-4.7-Flash' } })
+  const got = await api(h, 'GET', '/mcmp-api/config')
+  check('T39 GET 返回有效配置', got.status === 200 && got.body.config.rollbackLimit === 7 && got.body.config.autoStart === false && got.body.canSave === true, JSON.stringify(got.body))
+  const bad = await api(h, 'POST', '/mcmp-api/config', { rollbackLimit: 0, autoStart: true, provider: '', model: '' })
+  check('T39 非法回滚上限被拒绝', bad.status === 400 && bad.body.message.includes('1~99'), JSON.stringify(bad.body))
+  const half = await api(h, 'POST', '/mcmp-api/config', { rollbackLimit: 5, autoStart: true, provider: 'glm-vision', model: '' })
+  check('T39 提供商/模型未成对被拒绝', half.status === 400, JSON.stringify(half.body))
+  const ok = await api(h, 'POST', '/mcmp-api/config', { rollbackLimit: 5, autoStart: true, provider: 'glm-vision', model: 'glm-4.7-Flash' })
+  check('T39 保存成功', ok.status === 200 && ok.body.saved === true && ok.body.config.rollbackLimit === 5, JSON.stringify(ok.body))
+  check('T39 通过 configEditor 写入当前行', h.calls.configEdits.length === 1 && h.calls.configEdits[0].entry.id === 'mcmp' && h.calls.configEdits[0].next.rollbackLimit === 5 && h.calls.configEdits[0].next.autoStart === true)
+}
+
+console.log('== T40 插件页配置作为流水线默认值 ==')
+{
+  const h = makeHarness({ config: { rollbackLimit: 3, autoStart: false, provider: 'glm-vision', model: 'glm-4.7-Flash' }, behavior: allPass })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await waitUntil(() => h.requests().length > 0)
+  check('T40 配置模型生效', h.requests()[0].agentOptions.provider === 'glm-vision' && h.requests()[0].agentOptions.model === 'glm-4.7-Flash', JSON.stringify(h.requests()[0].agentOptions))
+  await settle(h, mark)
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T40 配置回滚上限生效', snap.body.supervisor.rollbackLimit === 3, JSON.stringify(snap.body.supervisor))
+  check('T40 autoStart=false 时系统提示先询问', h.calls.sections[0].text.includes('先用一句话询问') && !h.calls.sections[0].text.includes('直接调用 mcmp_start'), h.calls.sections[0].text)
+}
+
+console.log('== T41 命令参数覆盖插件页配置 ==')
+{
+  const h = makeHarness({ config: { rollbackLimit: 3, autoStart: true, provider: 'glm-vision', model: 'glm-4.7-Flash' }, behavior: allPass })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin --rollback-limit=5 --model deepseek-account/deepseek-flash')
+  await waitUntil(() => h.requests().length > 0)
+  check('T41 --model 覆盖配置模型', h.requests()[0].agentOptions.provider === 'deepseek-account' && h.requests()[0].agentOptions.model === 'deepseek-flash', JSON.stringify(h.requests()[0].agentOptions))
+  await settle(h, mark)
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T41 --rollback-limit 覆盖配置上限', snap.body.supervisor.rollbackLimit === 5, JSON.stringify(snap.body.supervisor))
+}
+
+console.log('== T42 不能保存配置时明确提示 ==')
+{
+  const h = makeHarness({ noConfigEditor: true })
+  const got = await api(h, 'GET', '/mcmp-api/config')
+  check('T42 canSave=false', got.status === 200 && got.body.canSave === false, JSON.stringify(got.body))
+  const res = await api(h, 'POST', '/mcmp-api/config', { rollbackLimit: 5, autoStart: true, provider: '', model: '' })
+  check('T42 POST 返回 503', res.status === 503 && res.body.message.includes('不能保存'), JSON.stringify(res.body))
+}
+
+console.log('== T43 流水线运行中拒绝保存配置 ==')
+{
+  const h = makeHarness({
+    behavior: (i, req) => (isExec(req) && execSub(req) === '0.1'
+      ? { text: '上报状态: SUCCESS\n完成', delay: 200 }
+      : allPass(i, req)),
+  })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  check('T43 流水线已开始', await waitUntil(() => h.requests().length > 0))
+  const res = await api(h, 'POST', '/mcmp-api/config', { rollbackLimit: 5, autoStart: true, provider: '', model: '' })
+  check('T43 运行中保存返回 409', res.status === 409 && res.body.message.includes('运行中'), JSON.stringify(res.body))
+  check('T43 运行中不写配置', h.calls.configEdits.length === 0)
+  await api(h, 'POST', '/mcmp-api/abort')
+  await settle(h, mark)
+}
+
+console.log('== T44 客户端注册插件页配置槽 ==')
+{
+  const fs = await import('node:fs')
+  const vm = await import('node:vm')
+  let factory
+  const previousWindow = globalThis.window
+  globalThis.window = { __ModuleLoader__: { load(options) { factory = options.factory } } }
+  try {
+    vm.runInThisContext(fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'))
+    const React = { createElement() { return null }, useState() { return [null, () => {}] }, useEffect() {} }
+    const mod = factory((name) => (name === 'react' ? React : {}))
+    const registrations = []
+    const ctx = {
+      effect(fn) { return fn() },
+      slots: {
+        inject(_name, register) { return register() },
+        register(options) { registrations.push(options); return () => {} },
+      },
+    }
+    mod.apply(ctx)
+    check('T44 注册 plugins.bundle.config', registrations.some((r) => r.name === 'plugins.bundle.config' && r.key === 'dsh-mcmp'), JSON.stringify(registrations))
+    check('T44 仍注册浮窗', registrations.some((r) => r.name === 'shell.overlay'))
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
 }
 
 console.log(failures === 0 ? '\n全部通过 ✓' : '\n' + failures + ' 项失败 ✗')
