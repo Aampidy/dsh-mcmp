@@ -1,8 +1,14 @@
 /**
- * dsh-mcmp 冒烟测试(v3 架构:五阶段 + 中控台双模块):
- * 用伪造的 Cordis ctx 驱动 apply(),验证启动、执行→扫描/评审路由、回滚与强制锁定、
- * P3 定点修改、执行失败重试与暂停、断点续跑、中止(含兜底阶段)、重置、_report.yaml
- * 文件路由、--from 补全、识图探测、--model 路由、API 路由等路径。
+ * dsh-mcmp 冒烟测试(v3.2 接口)
+ *
+ * 用伪造的 Cordis ctx 驱动 apply(),按当前 DSH 0.2.2 的真实接口模拟:
+ *  - 子智能体走 subagents.startActivation(spec),spec 直接带 prompt/parent/delivery;
+ *  - 会话只提供 deriveMessages(),snapshotEvents() 被调用即失败;
+ *  - 断点续跑读工作区 .mcmp-progress.json,不再往会话日志写自定义事件。
+ *
+ * 覆盖:启动与事件合法性、执行→扫描/评审路由、回滚与强制锁定、P3 定点修改、
+ * 失败重试与暂停、断点续跑、重置、--from、赛题提取、--model、中止、兜底定稿、API 路由。
+ *
  * 运行:node tests/smoke.mjs
  */
 import { apply } from '../lib/index.js'
@@ -14,89 +20,154 @@ function check(name, cond, extra) {
   console.log((ok ? '  PASS ' : '  FAIL ') + name + (extra !== undefined ? ' :: ' + extra : ''))
 }
 
-const PROBLEM_EVENT = { type: 'user/message', data: { content: [{ type: 'text', text: '赛题:生产过程中的决策问题。某企业生产畅销电子产品,需要购买零配件并装配为成品,这是2024年全国大学生数学建模竞赛的B题,需要完成四个子问题的建模与求解。' }] } }
+const PROBLEM = '赛题:生产过程中的决策问题。某企业生产畅销电子产品,需要购买零配件并装配为成品,这是2024年全国大学生数学建模竞赛的B题,需要完成四个子问题的建模与求解。'
+const PROBLEM_MESSAGE = { role: 'user', content: [{ type: 'text', text: PROBLEM }] }
+const ALLOWED_EVENTS = new Set([
+  'tool-workflow/run-start',
+  'tool-workflow/agent-start',
+  'tool-workflow/agent-end',
+  'tool-workflow/run-end',
+])
 
-function makeHarness({ events = [], toolsSchemas = [], subagentBehavior, fsEntries = [], reportContent = null, defaultModel, retryMs = [1, 1, 1] } = {}) {
-  const calls = { commands: [], routes: [], sections: [], listeners: [], appends: [], fsWrites: [] }
-  const signals = [] // 每个子任务收到的 signal,用于验证中止链路
-  const requests = [] // 每次 subagents.start 收到的完整请求,用于验证 agentOptions 传递
+function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers = ['spawn'], behavior, defaultModel, reportContent = null, retryMs = [1, 1, 1] } = {}) {
+  const calls = { commands: [], routes: [], sections: [], listeners: [], appends: [], fsWrites: [], fsDeletes: [] }
+  const requests = []
+  const signals = []
+  const files = new Map()
+  const wsDir = 'C:\\ws\\demo/数学建模流水线'
+  const progressPath = wsDir + '/.mcmp-progress.json'
+  if (progress !== null) files.set(progressPath, JSON.stringify({ done: progress }))
+
   const session = {
     id: 's-test',
-    header: { cwd: 'C:\\ws\\demo', origin: 'user' },
-    events,
-    // 与真实 DSH 一致:append 既记录事件,也写回会话日志(续跑扫描依赖后者)
-    append(type, data) { calls.appends.push({ type, data }); session.events.push({ type, data }) },
+    header: { cwd: 'C:\\ws\\demo' },
+    append(type, data) { calls.appends.push({ type, data }) },
+    deriveMessages() { return messages },
+    snapshotEvents() { throw new Error('测试禁止使用已废弃的 snapshotEvents()') },
   }
   const agent = { session }
-  let children = 0
+
   const subagents = {
-    list: () => ['spawn'],
-    async start(provider, req) {
-      children++
-      const idx = children
-      signals.push(req.signal)
+    getProvider(name) { return providers.includes(name) ? { name } : undefined },
+    async startActivation(spec) {
+      if (!Array.isArray(spec.prompt) || !spec.prompt[0] || spec.prompt[0].type !== 'text') throw new Error('startActivation 需要 prompt 内容块数组')
+      if (!spec.parent) throw new Error('startActivation 需要 parent Agent')
+      if (spec.delivery !== 'caller') throw new Error('startActivation 需要 delivery=caller')
+      const idx = requests.length + 1
+      const req = {
+        idx,
+        provider: spec.provider,
+        label: spec.label,
+        prompt: spec.prompt,
+        parent: spec.parent,
+        agentOptions: spec.agentOptions,
+        signal: spec.signal,
+        delivery: spec.delivery,
+      }
       requests.push(req)
-      const r = typeof subagentBehavior === 'function'
-        ? subagentBehavior(idx, req)
-        : { text: 'ok ' + idx, stopReason: 'completed' }
-      const delay = typeof r.delay === 'number' ? r.delay : 0
+      signals.push(spec.signal)
+      const result = typeof behavior === 'function' ? (behavior(idx, req) || {}) : {}
+      const delay = typeof result.delay === 'number' ? result.delay : 0
       return {
-        id: 'c' + idx,
-        result: (async () => {
-          if (delay > 0) await new Promise((res) => setTimeout(res, delay))
-          return { output: [{ type: 'text', text: r.text }], stopReason: r.stopReason }
-        })(),
+        childId: 'c' + idx,
+        result: new Promise((resolve) => {
+          let settled = false
+          const finish = (reason) => {
+            if (settled) return
+            settled = true
+            resolve({ output: [{ type: 'text', text: result.text || '' }], stopReason: reason })
+          }
+          if (spec.signal && spec.signal.aborted) { finish('aborted'); return }
+          if (spec.signal) spec.signal.addEventListener('abort', () => finish('aborted'), { once: true })
+          setTimeout(() => finish(result.stopReason || 'completed'), delay)
+        }),
         dispose: async () => {},
       }
     },
   }
+
+  const fs = {
+    async resolve(p) { return { path: String(p) } },
+    async readText(target) {
+      if (files.has(target.path)) return files.get(target.path)
+      if (String(target.path).includes('_report.yaml') && reportContent !== null) return reportContent
+      throw new Error('ENOENT')
+    },
+    async writeText(target, content) {
+      files.set(target.path, content)
+      calls.fsWrites.push({ path: target.path, content })
+    },
+    async deleteFile(target) {
+      calls.fsDeletes.push(target.path)
+      files.delete(target.path)
+    },
+    async listDir() { return [] },
+    async stat() { return { type: 'file' } },
+  }
+
   const ctx = {
     get(name) {
       switch (name) {
-        case 'commands': return { register(def) { calls.commands.push(def) } }
-        case 'agents': return { get: () => agent }
+        case 'commands': return { register(def) { calls.commands.push(def); return () => {} } }
         case 'subagents': return subagents
-        case 'systemPrompt': return { section(s) { calls.sections.push(s) } }
-        case 'webServer': return { register(route) { calls.routes.push(route) } }
-        case 'fs': return {
-          async resolve(p) { return { path: String(p) } },
-          async listDir() { return fsEntries },
-          async stat() { return { type: 'file' } },
-          async readText(t) {
-            if (String(t.path).includes('_report.yaml') && reportContent !== null) return reportContent
-            throw new Error('ENOENT')
-          },
-          async writeText(t, content) {
-            calls.fsWrites.push({ path: String(t.path), content })
-            return { version: 'v1' }
-          },
-        }
+        case 'systemPrompt': return { section(section) { calls.sections.push(section); return () => {} } }
+        case 'webServer': return { register(route) { calls.routes.push(route); return () => {} } }
+        case 'fs': return fs
         case 'agentDefaultModel': return defaultModel === undefined ? undefined : { currentSelection: () => defaultModel }
-        case 'tools': return { schemas: () => toolsSchemas }
         case 'mcmpRetryBackoffMs': return retryMs
         default: return undefined
       }
     },
+    effect(fn) { fn() },
     on(name, fn) { calls.listeners.push({ name, fn }) },
   }
   apply(ctx)
+
   const byName = (n) => calls.commands.find((c) => c.name === n)
-  return { calls, session, agent, byName, getChildren: () => children, signals: () => signals, requests: () => requests }
+  return {
+    calls, session, agent, byName,
+    requests: () => requests,
+    signals: () => signals,
+    files, wsDir, progressPath,
+  }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const run = (h, rawInput) => h.byName('loopbegin').handler({ agent: h.agent, rawInput })
-const lastRunEnd = (h) => h.calls.appends.filter((a) => a.type === 'tool-workflow/run-end').pop()
-const countType = (h, t) => h.calls.appends.filter((a) => a.type === t).length
 
-// 子任务标签分类:执行Agent(阶段X·y.z)/ 扫描验证 / 评审决策 / 兜底定稿
+async function waitUntil(cond, timeout = 3000) {
+  const started = Date.now()
+  while (!cond()) {
+    if (Date.now() - started > timeout) return false
+    await sleep(5)
+  }
+  return true
+}
+
+function lastRunEnd(h) {
+  return h.calls.appends.filter((a) => a.type === 'tool-workflow/run-end').pop()
+}
+
+async function settle(h, mark = 0, timeout = 5000) {
+  const ok = await waitUntil(() => h.calls.appends.slice(mark).some((a) => a.type === 'tool-workflow/run-end'), timeout)
+  await sleep(20)
+  return ok
+}
+
+function countType(h, type) {
+  return h.calls.appends.filter((a) => a.type === type).length
+}
+
+function checkEvents(h, label) {
+  const bad = h.calls.appends.filter((a) => !ALLOWED_EVENTS.has(a.type))
+  check(label + ' 只写入 DSH 已声明的 workflow 事件', bad.length === 0, bad.map((a) => a.type).join(','))
+}
+
 const isScan = (req) => String(req.label).startsWith('中控台·扫描验证')
 const isReview = (req) => String(req.label).startsWith('中控台·评审决策')
 const isFinal = (req) => String(req.label).startsWith('兜底')
 const isExec = (req) => !isScan(req) && !isReview(req) && !isFinal(req)
 const execSub = (req) => (String(req.label).match(/·(\d+\.\d+) /) || [])[1] || ''
 
-// 默认全通过行为:执行 SUCCESS → 扫描 PASS
 const allPass = (i, req) => {
   if (isExec(req)) return { text: '上报状态: SUCCESS\n工作完成', stopReason: 'completed' }
   if (isScan(req)) return { text: '扫描结论: PASS', stopReason: 'completed' }
@@ -105,354 +176,439 @@ const allPass = (i, req) => {
   return { text: 'x', stopReason: 'completed' }
 }
 
-console.log('== T1 全新运行:22 个子阶段全部 SUCCESS+PASS,不触发评审/兜底 ==')
-{
-  const h = makeHarness({ events: [PROBLEM_EVENT], subagentBehavior: allPass })
-  const r = await run(h, '/loopbegin')
-  check('T1 启动成功', r && r.kind === 'success')
-  await sleep(80)
-  check('T1 子智能体数=44(22 执行 + 22 扫描)', h.getChildren() === 44, 'children=' + h.getChildren())
-  check('T1 卡片事件(1 run-start + 44 start + 44 end + 22 substage-done + 1 run-end)',
-    countType(h, 'tool-workflow/run-start') === 1 && countType(h, 'tool-workflow/agent-start') === 44
-    && countType(h, 'tool-workflow/agent-end') === 44 && countType(h, 'tool-workflow/substage-done') === 22
-    && countType(h, 'tool-workflow/run-end') === 1,
-    'start=' + countType(h, 'tool-workflow/agent-start') + ' done=' + countType(h, 'tool-workflow/substage-done'))
-  check('T1 run-end 为 completed', lastRunEnd(h).data.stopReason === 'completed')
-  let body = null
-  h.calls.routes[0].handler({ method: 'GET', url: '/mcmp-api/state' }, { writeHead() {}, end(b) { body = JSON.parse(b) } })
-  check('T1 快照:stages=5 且全部完成', body && Array.isArray(body.stages) && body.stages.length === 5 && body.stages[4].done === 3 && body.done === 22 && body.total === 22, body && JSON.stringify({ done: body.done, total: body.total, s4: body.stages && body.stages[4].done }))
-  check('T1 快照:supervisor 回滚 0/10 未锁定', body && body.supervisor && body.supervisor.rollbackCount === 0 && body.supervisor.forcedFinal === false)
+function start(h, rawInput) {
+  return h.byName('loopbegin').handler({ agent: h.agent, rawInput })
 }
 
-console.log('== T2 执行失败重试(架构 3.8):失败1次后成功 ==')
+async function api(h, method, url) {
+  const route = h.calls.routes[0]
+  if (!route) throw new Error('没有注册 /mcmp-api 路由')
+  let status = 0
+  let raw = ''
+  await route.handler({ method, url }, { writeHead(code) { status = code }, end(body) { raw = body } })
+  let body = null
+  try { body = raw ? JSON.parse(raw) : null } catch (err) { /* 非 JSON 响应 */ }
+  return { status, body, raw }
+}
+
+function readProgress(h) {
+  return JSON.parse(h.files.get(h.progressPath))
+}
+
+console.log('== T1 全新运行:22 个子阶段全部 SUCCESS+PASS,事件与会话日志合法 ==')
 {
-  let execFails = 0
+  const h = makeHarness({ behavior: allPass })
+  const mark = h.calls.appends.length
+  const r = await start(h, '/loopbegin')
+  check('T1 启动成功', r && r.kind === 'success', r && r.text)
+  await settle(h, mark)
+  check('T1 子智能体数=44(22 执行 + 22 扫描)', h.requests().length === 44, 'requests=' + h.requests().length)
+  check('T1 卡片事件计数', countType(h, 'tool-workflow/run-start') === 1 && countType(h, 'tool-workflow/agent-start') === 44
+    && countType(h, 'tool-workflow/agent-end') === 44 && countType(h, 'tool-workflow/run-end') === 1,
+    'start=' + countType(h, 'tool-workflow/agent-start') + ' end=' + countType(h, 'tool-workflow/agent-end'))
+  checkEvents(h, 'T1')
+  const first = h.requests()[0]
+  check('T1 startActivation 直接收到 prompt 数组与 parent', Array.isArray(first.prompt) && first.prompt[0].type === 'text' && first.parent === h.agent)
+  check('T1 delivery=caller、provider=spawn', first.delivery === 'caller' && first.provider === 'spawn')
+  check('T1 未显式指定模型时不传 agentOptions', first.agentOptions === undefined)
+  check('T1 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
+  check('T1 工作区进度=22', readProgress(h).done === 22, JSON.stringify(readProgress(h)))
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T1 快照:5 阶段打点 4/3/5/7/3,总进度 22/22',
+    snap.status === 200 && snap.body.done === 22 && JSON.stringify(snap.body.stages.map((s) => s.done)) === '[4,3,5,7,3]',
+    snap.body && JSON.stringify(snap.body.stages.map((s) => s.done)))
+  check('T1 快照:中控台 0 回滚未锁定', snap.body.supervisor.rollbackCount === 0 && snap.body.supervisor.forcedFinal === false)
+  const status = h.byName('loopstatus').handler()
+  check('T1 /loopstatus 显示已完成', status.kind === 'success' && status.text.includes('已完成') && status.text.includes('22/22'), status.text)
+}
+
+console.log('== T2 执行失败重试(架构 3.8):失败 1 次后成功 ==')
+{
+  let failed = false
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    subagentBehavior: (i, req) => {
-      if (isExec(req) && execSub(req) === '0.1' && execFails++ === 0) return { text: 'x', stopReason: 'failed' }
+    behavior: (i, req) => {
+      if (isExec(req) && execSub(req) === '0.1' && !failed) { failed = true; return { text: 'x', stopReason: 'failed' } }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(120)
-  check('T2 重试后完成(children=44+1)', h.getChildren() === 45, 'children=' + h.getChildren())
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T2 重试后完成(45 个子任务)', h.requests().length === 45, 'requests=' + h.requests().length)
   check('T2 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
 }
 
-console.log('== T3 执行失败 4 次(含3重试)→ 暂停 + transactions.log + 兜底 ==')
+console.log('== T3 执行失败 4 次(含 3 重试)→ 暂停 + transactions.log + 兜底 ==')
 {
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    subagentBehavior: (i, req) => {
+    behavior: (i, req) => {
       if (isExec(req) && execSub(req) === '0.1') return { text: 'x', stopReason: 'failed' }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(150)
-  check('T3 子智能体数=5(0.1 执行4次 + 兜底1次)', h.getChildren() === 5, 'children=' + h.getChildren())
-  check('T3 run-end 为 error(暂停人工介入)', lastRunEnd(h).data.stopReason === 'error', JSON.stringify(lastRunEnd(h).data))
-  check('T3 失败写入 transactions.log', h.calls.fsWrites.some((w) => w.path.includes('transactions.log')), JSON.stringify(h.calls.fsWrites.map((w) => w.path)))
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T3 子智能体数=5(0.1 执行 4 次 + 兜底 1 次)', h.requests().length === 5, 'requests=' + h.requests().length)
+  check('T3 run-end 为 error', lastRunEnd(h).data.stopReason === 'error', JSON.stringify(lastRunEnd(h).data))
+  check('T3 失败写入 transactions.log', h.calls.fsWrites.some((w) => w.path.endsWith('transactions.log') && w.content.includes('执行失败')))
+  check('T3 进度停在 0', readProgress(h).done === 0)
+  checkEvents(h, 'T3')
 }
 
-console.log('== T4 执行Agent上报 HAS_ISSUES → 评审决策 ROLLBACK → 阶段级回滚重跑 ==')
+console.log('== T4 上报 HAS_ISSUES → 评审 ROLLBACK → 阶段级回滚重跑 ==')
 {
-  let t2_3 = 0
+  let raised = false
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    subagentBehavior: (i, req) => {
-      if (isExec(req) && execSub(req) === '2.3') {
-        t2_3++
-        if (t2_3 === 1) return { text: '上报状态: HAS_ISSUES\n问题:求解结果为负', stopReason: 'completed' }
-      }
+    behavior: (i, req) => {
+      if (isExec(req) && execSub(req) === '2.3' && !raised) { raised = true; return { text: '上报状态: HAS_ISSUES\n问题:求解结果为负', stopReason: 'completed' } }
       if (isReview(req)) return { text: '决策: ROLLBACK\n评级: P2\n回滚目标: 阶段二', stopReason: 'completed' }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(150)
-  check('T4 回滚事件已记录(1次)', countType(h, 'tool-workflow/rollback') === 1, 'rollback=' + countType(h, 'tool-workflow/rollback'))
-  check('T4 回滚后重跑:2.1 执行两次', h.requests().filter((r) => isExec(r) && execSub(r) === '2.1').length === 2, '2.1次数=' + h.requests().filter((r) => isExec(r) && execSub(r) === '2.1').length)
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T4 不再写自定义回滚事件', countType(h, 'tool-workflow/rollback') === 0)
+  checkEvents(h, 'T4')
+  check('T4 回滚后重跑:2.1 执行两次', h.requests().filter((r) => isExec(r) && execSub(r) === '2.1').length === 2)
   check('T4 最终 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
-  let body = null
-  h.calls.routes[0].handler({ method: 'GET', url: '/mcmp-api/state' }, { writeHead() {}, end(b) { body = JSON.parse(b) } })
-  check('T4 快照:supervisor.rollbackCount=1 且 issues.P2=1', body && body.supervisor.rollbackCount === 1 && body.supervisor.issues.P2 === 1, body && JSON.stringify(body.supervisor))
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T4 快照:rollbackCount=1 且 issues.P2=1', snap.body.supervisor.rollbackCount === 1 && snap.body.supervisor.issues.P2 === 1, JSON.stringify(snap.body.supervisor))
 }
 
-console.log('== T5 评审决策 P3 → 精确定点修改,继续推进(不回滚) ==')
+console.log('== T5 评审 P3 → 定点修改,继续推进(不回滚) ==')
 {
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    subagentBehavior: (i, req) => {
+    behavior: (i, req) => {
       if (isExec(req) && execSub(req) === '1.1') return { text: '上报状态: HAS_ISSUES\n小问题', stopReason: 'completed' }
       if (isReview(req)) return { text: '决策: P3_FIX\n评级: P3\n{"p3_fix":{"fixed":true}}', stopReason: 'completed' }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(120)
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
   check('T5 无回滚事件', countType(h, 'tool-workflow/rollback') === 0)
   check('T5 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
-  let body = null
-  h.calls.routes[0].handler({ method: 'GET', url: '/mcmp-api/state' }, { writeHead() {}, end(b) { body = JSON.parse(b) } })
-  check('T5 快照:issues.P3=1', body && body.supervisor.issues.P3 === 1, body && JSON.stringify(body.supervisor && body.supervisor.issues))
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T5 快照:issues.P3=1', snap.body.supervisor.issues.P3 === 1, JSON.stringify(snap.body.supervisor.issues))
 }
 
 console.log('== T6 扫描验证发现问题 → 转交评审决策 P3 → 继续 ==')
 {
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    subagentBehavior: (i, req) => {
-      if (isExec(req) && execSub(req) === '2.2') return { text: '上报状态: SUCCESS\n完成', stopReason: 'completed' }
+    behavior: (i, req) => {
       if (isScan(req) && req.label.includes('2.2')) return { text: '扫描结论: HAS_ISSUES\n{"issues_found":[{"rating":"P3"}]}', stopReason: 'completed' }
       if (isReview(req)) return { text: '决策: P3_FIX\n评级: P3', stopReason: 'completed' }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(120)
-  check('T6 评审决策被触发(扫描转交)', h.requests().some((r) => isReview(r)), 'review=' + h.requests().filter((r) => isReview(r)).length)
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T6 评审决策被触发(扫描转交)', h.requests().some(isReview))
   check('T6 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
 }
 
-console.log('== T7 同一阶段回滚 10 次 → FORCED_FINAL 强制锁定;锁定后再回滚 → 降级 P3 继续推进 ==')
+console.log('== T7 同一阶段回滚 10 次 → FORCED_FINAL;锁定后回滚请求降级 P3 ==')
 {
-  // 1.1 每次上报 HAS_ISSUES,评审每次都裁定回滚到阶段一;第10次触发锁定;
-  // 锁定后 1.2 再次触发回滚请求(目标仍是阶段一)→ 应降级为 P3 处理,计数器不再增长
   let reviews = 0
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    subagentBehavior: (i, req) => {
+    behavior: (i, req) => {
       if (isExec(req) && (execSub(req) === '1.1' || execSub(req) === '1.2')) return { text: '上报状态: HAS_ISSUES\n持续问题', stopReason: 'completed' }
       if (isReview(req)) { reviews++; return { text: '决策: ROLLBACK\n评级: P1\n回滚目标: 阶段一', stopReason: 'completed' } }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(250)
-  check('T7 评审决策执行 11 次(10 次回滚 + 1 次锁定后降级)', reviews === 11, 'reviews=' + reviews)
-  check('T7 回滚事件 10 次(锁定后不再计数)', countType(h, 'tool-workflow/rollback') === 10, 'rollback=' + countType(h, 'tool-workflow/rollback'))
-  check('T7 锁定后继续推进并完成', lastRunEnd(h).data.stopReason === 'completed', JSON.stringify(lastRunEnd(h).data))
-  let body = null
-  h.calls.routes[0].handler({ method: 'GET', url: '/mcmp-api/state' }, { writeHead() {}, end(b) { body = JSON.parse(b) } })
-  check('T7 快照:supervisor.forcedFinal=true 且 rollbackCount=10(不超限)', body && body.supervisor.forcedFinal === true && body.supervisor.rollbackCount === 10, body && JSON.stringify(body.supervisor))
-  check('T7 锁定写入 transactions.log', h.calls.fsWrites.some((w) => w.content.includes('FORCED_FINAL')), 'writes=' + h.calls.fsWrites.length)
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T7 评审决策 11 次(10 次回滚 + 1 次降级)', reviews === 11, 'reviews=' + reviews)
+  check('T7 锁定后继续完成', lastRunEnd(h).data.stopReason === 'completed')
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T7 快照:forcedFinal=true 且 rollbackCount=10', snap.body.supervisor.forcedFinal === true && snap.body.supervisor.rollbackCount === 10, JSON.stringify(snap.body.supervisor))
+  check('T7 锁定写入 transactions.log', h.calls.fsWrites.some((w) => w.content.includes('FORCED_FINAL')))
+  checkEvents(h, 'T7')
 }
 
 console.log('== T8 运行中中止 → cancelled + 兜底定稿 ==')
 {
-  const h = makeHarness({ events: [PROBLEM_EVENT], subagentBehavior: allPass })
-  await run(h, '/loopbegin')
-  const route = h.calls.routes[0].handler
-  route({ method: 'POST', url: '/mcmp-api/abort' }, { writeHead() {}, end() {} })
-  await sleep(80)
+  const h = makeHarness({
+    behavior: (i, req) => {
+      if (isExec(req) && execSub(req) === '0.1') return { text: '慢任务', stopReason: 'completed', delay: 80 }
+      return allPass(i, req)
+    },
+  })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await waitUntil(() => h.requests().length > 0)
+  await api(h, 'POST', '/mcmp-api/abort')
+  await settle(h, mark)
   check('T8 run-end 为 cancelled', lastRunEnd(h).data.stopReason === 'cancelled', JSON.stringify(lastRunEnd(h).data))
-  check('T8 兜底定稿执行(至少 2 个子任务)', h.getChildren() >= 2, 'children=' + h.getChildren())
+  check('T8 兜底定稿已启动', h.requests().some(isFinal))
 }
 
-console.log('== T9 _report.yaml 文件路由(文件优先于回复) ==')
+console.log('== T9 _report.yaml 优先于回复文本 ==')
 {
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    reportContent: 'status: "NEEDS_REVIEW"\nissues:\n  - problem: "不确定"\n',
-    subagentBehavior: (i, req) => {
+    reportContent: 'status: "NEEDS_REVIEW"\nissues: []\n',
+    behavior: (i, req) => {
       if (isExec(req)) return { text: '上报状态: SUCCESS\n回复说成功', stopReason: 'completed' }
       if (isReview(req)) return { text: '决策: NO_ACTION\n评级: P3', stopReason: 'completed' }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(120)
-  check('T9 文件 status=NEEDS_REVIEW → 走评审(而非扫描)', h.requests().filter((r) => isReview(r)).length === 22, 'reviews=' + h.requests().filter((r) => isReview(r)).length)
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T9 22 次都走评审', h.requests().filter(isReview).length === 22, 'reviews=' + h.requests().filter(isReview).length)
   check('T9 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
 }
 
-console.log('== T10 断点续跑:已完成 5 个子阶段 → 从第 6 个继续 ==')
+console.log('== T10 断点续跑:工作区进度=5 → 从第 6 个继续 ==')
 {
-  const doneEvents = ['0.1', '0.2', '0.3', '0.4', '1.1'].map((k) => ({ type: 'tool-workflow/substage-done', data: { runId: 'r0', subKey: k, pass: 1 } }))
-  const h = makeHarness({
-    events: [PROBLEM_EVENT, { type: 'tool-workflow/run-start', data: { runId: 'r0', name: '数学建模竞赛自动化论文撰写系统v3' } }, ...doneEvents],
-    subagentBehavior: allPass,
-  })
-  const r = await run(h, '/loopbegin')
-  check('T10 启动提示含跳过 5 个子阶段', r && r.kind === 'success' && /跳过此前完成的 5 个子阶段/.test(r.text), r && r.text.split('\n')[1])
-  await sleep(120)
-  check('T10 实际子任务数=(22-5)*2=34', h.getChildren() === 34, 'children=' + h.getChildren())
+  const h = makeHarness({ progress: 5, behavior: allPass })
+  const mark = h.calls.appends.length
+  const r = await start(h, '/loopbegin')
+  check('T10 启动提示含跳过 5 个', r && r.kind === 'success' && r.text.includes('跳过已完成的 5 个子阶段'), r && r.text)
+  await settle(h, mark)
+  check('T10 只跑 (22-5)*2=34 个子任务', h.requests().length === 34, 'requests=' + h.requests().length)
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T10 续跑后阶段打点 4/3/5/7/3,进度 22/22',
+    snap.body.done === 22 && JSON.stringify(snap.body.stages.map((s) => s.done)) === '[4,3,5,7,3]',
+    snap.body && JSON.stringify({ done: snap.body.done, stages: snap.body.stages.map((s) => s.done) }))
+  check('T10 进度文件写到 22', readProgress(h).done === 22)
 }
 
-console.log('== T11 完成后再启动 → 提示无需重复;重置后 → 全新开始 ==')
+console.log('== T11 完成后拒绝重复;重置清空进度后再跑 ==')
 {
-  const h = makeHarness({ events: [PROBLEM_EVENT], subagentBehavior: allPass })
-  await run(h, '/loopbegin')
-  await sleep(120)
-  const r2 = await run(h, '/loopbegin')
-  check('T11 不重置时提示无需重复(22)', r2 && r2.kind === 'error' && /已完成 22/.test(r2.text), r2 && r2.text)
-  let body = null
-  h.calls.routes[0].handler({ method: 'POST', url: '/mcmp-api/reset' }, { writeHead() {}, end(b) { body = JSON.parse(b) } })
-  check('T11 POST /reset 成功', body && body.ok === true)
-  check('T11 会话追加了重置标记', h.calls.appends.some((a) => a.type === 'tool-workflow/mcmp-reset'))
-  const r3 = await run(h, '/loopbegin')
-  check('T11 重置后为全新运行', r3 && r3.kind === 'success' && /全新运行/.test(r3.text) && !/断点续跑:已跳过/.test(r3.text), r3 && r3.text.split('\n')[1])
-  await sleep(120)
-  check('T11 重置后再跑 44 个子任务', h.getChildren() === 88, 'children=' + h.getChildren())
+  const h = makeHarness({ behavior: allPass })
+  let mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  const again = await start(h, '/loopbegin')
+  check('T11 不重置时提示已完成 22', again.kind === 'error' && /已完成全部 22/.test(again.text), again.text)
+  const reset = await api(h, 'POST', '/mcmp-api/reset')
+  check('T11 POST /reset 成功', reset.status === 200 && reset.body.ok === true, JSON.stringify(reset.body))
+  check('T11 进度文件已删除', !h.files.has(h.progressPath), h.calls.fsDeletes.join(','))
+  mark = h.calls.appends.length
+  const fresh = await start(h, '/loopbegin')
+  check('T11 重置后为全新运行', fresh.kind === 'success' && fresh.text.includes('全新运行'), fresh.text)
+  await settle(h, mark)
+  check('T11 再跑一遍后共 88 个子任务', h.requests().length === 88, 'requests=' + h.requests().length)
 }
 
-console.log('== T12 触发器:以 /loopbegin 开头的用户消息自动启动 ==')
+console.log('== T12 --from 路径解析(含空格且后跟其他参数) ==')
 {
-  const h = makeHarness({ events: [PROBLEM_EVENT], subagentBehavior: allPass })
-  const listener = h.calls.listeners.find((l) => l.name === 'session/event')
-  const fakeSession = { id: 's-x', header: { cwd: 'C:\\ws\\demo', origin: 'user' }, events: [PROBLEM_EVENT] }
-  const fakeEvent = { type: 'user/message', data: { content: [{ type: 'text', text: '/loopbegin\n' + PROBLEM_EVENT.data.content[0].text }] } }
-  listener.fn(fakeSession, fakeEvent)
-  await sleep(120)
-  check('T12 触发器自动启动并执行 44 个子任务', h.getChildren() === 44, 'children=' + h.getChildren())
+  const h = makeHarness({ behavior: allPass })
+  const mark = h.calls.appends.length
+  const r = await start(h, '/loopbegin --from C:\\problems\\题目 b.md --rollback-limit=5')
+  check('T12 启动成功', r && r.kind === 'success', r && r.text)
+  await waitUntil(() => h.requests().length > 0)
+  const prompt = h.requests()[0].prompt[0].text
+  check('T12 文件路径未被参数污染', prompt.includes('赛题原文文件: C:\\problems\\题目 b.md') && !prompt.includes('赛题原文文件: C:\\problems\\题目 b.md --rollback-limit'), prompt.split('\n').find((l) => l.includes('赛题原文文件')))
+  await settle(h, mark)
 }
 
-console.log('== T13 --from 路径解析(后面带其他参数) ==')
+console.log('== T13 五阶段提示词:六维度、教训/索引、视觉自检 ==')
 {
-  let firstPrompt = ''
-  const h = makeHarness({
-    subagentBehavior: (i, req) => { if (i === 1) firstPrompt = req.prompt[0].text; return allPass(i, req) },
-  })
-  const r = await run(h, '/loopbegin --from C:\\problems\\题目 b.md --rollback-limit=5')
-  check('T13 启动成功(路径含空格且后跟 --rollback-limit)', r && r.kind === 'success')
-  await sleep(80)
-  const fileLine = firstPrompt.match(/赛题原文文件: ([^\n]+)/)
-  check('T13 赛题文件路径未被 --rollback-limit 污染', fileLine && fileLine[1].indexOf('--rollback-limit') === -1 && fileLine[1].indexOf('题目 b.md') >= 0, fileLine && fileLine[1])
+  const h = makeHarness({ behavior: allPass })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  const exec13 = h.requests().find((r) => isExec(r) && execSub(r) === '1.3')
+  const text = exec13 ? exec13.prompt[0].text : ''
+  check('T13 1.3 提示词含六维度标准', text.includes('教训对照') && text.includes('视觉合理性'))
+  check('T13 1.3 提示词含教训/索引必读', text.includes('ROLLBACK_LESSONS.yaml') && text.includes('FILE_INDEX.yaml'))
+  check('T13 1.3 提示词要求必须调用视觉模块', text.includes('【必须】按3.3两阶段流程调用视觉模块审阅'))
+  check('T13 1.3 提示词以子智能体自身工具为准', text.includes('以你自己的工具列表为准') && !text.includes('vision_describe'))
+  check('T13 执行提示词要求 _report.yaml 与首行协议', text.includes('_report.yaml') && text.includes('上报状态: SUCCESS|HAS_ISSUES|NEEDS_REVIEW'))
 }
 
-console.log('== T14 识图能力探测与五阶段提示词内容 ==')
+console.log('== T14 子任务模型路由 ==')
 {
-  let s13Prompt = ''
-  const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    toolsSchemas: [{ name: 'vision_describe' }, { name: 'read_image' }],
-    subagentBehavior: (i, req) => { if (isExec(req) && execSub(req) === '1.3' && !s13Prompt) s13Prompt = req.prompt[0].text; return allPass(i, req) },
-  })
-  const r = await run(h, '/loopbegin')
-  check('T14 启动成功', r && r.kind === 'success')
-  await sleep(80)
-  check('T14 1.3 执行提示词含统一质疑标准六维度', s13Prompt.indexOf('教训对照') >= 0 && s13Prompt.indexOf('视觉合理性') >= 0)
-  check('T14 1.3 执行提示词含教训/索引必读', s13Prompt.indexOf('ROLLBACK_LESSONS.yaml') >= 0 && s13Prompt.indexOf('FILE_INDEX.yaml') >= 0)
-  check('T14 1.3 执行提示词含宿主侧探测的识图工具', s13Prompt.indexOf('vision_describe') >= 0)
-  check('T14 1.3 执行提示词要求必须调用视觉模块', s13Prompt.indexOf('【必须】按3.3两阶段流程调用视觉模块审阅') >= 0)
-  check('T14 执行提示词要求上报 _report.yaml 与首行上报状态', s13Prompt.indexOf('_report.yaml') >= 0 && s13Prompt.indexOf('上报状态: SUCCESS|HAS_ISSUES|NEEDS_REVIEW') >= 0)
+  const h = makeHarness({ behavior: allPass, defaultModel: { provider: 'deepseek-account', model: 'deepseek-flash' } })
+  let mark = h.calls.appends.length
+  await start(h, '/loopbegin --model glm-vision/glm-4.7-Flash')
+  await waitUntil(() => h.requests().length > 0)
+  check('T14 --model 覆盖当前选择', h.requests()[0].agentOptions.provider === 'glm-vision' && h.requests()[0].agentOptions.model === 'glm-4.7-Flash', JSON.stringify(h.requests()[0].agentOptions))
+  await settle(h, mark)
+
+  const h2 = makeHarness({ behavior: allPass, defaultModel: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'max' } })
+  mark = h2.calls.appends.length
+  await start(h2, '/loopbegin')
+  await waitUntil(() => h2.requests().length > 0)
+  check('T14 默认跟随父对话当前选择(含推理强度)', h2.requests()[0].agentOptions.provider === 'deepseek-account' && h2.requests()[0].agentOptions.model === 'deepseek-flash' && h2.requests()[0].agentOptions.reasoningEffort === 'max', JSON.stringify(h2.requests()[0].agentOptions))
+  await settle(h2, mark)
+
+  const h3 = makeHarness({ behavior: allPass })
+  mark = h3.calls.appends.length
+  await start(h3, '/loopbegin')
+  await waitUntil(() => h3.requests().length > 0)
+  check('T14 读不到选择时不传 agentOptions(继承父会话)', h3.requests()[0].agentOptions === undefined)
+  await settle(h3, mark)
+
+  const badModel = await start(makeHarness({ behavior: allPass }), '/loopbegin --model --provider glm')
+  check('T14 --model 缺值时报错', badModel.kind === 'error' && badModel.text.includes('--model 需要写成'))
 }
 
-console.log('== T15 API 路由与命令 ==')
+console.log('== T15 命令与 API 路由 ==')
 {
   const h = makeHarness({})
-  const route = h.calls.routes[0].handler
-  let status = 0, body = null
-  route({ method: 'GET', url: '/mcmp-api/state' }, { writeHead(c) { status = c }, end(b) { body = JSON.parse(b) } })
-  check('T15 GET /state 返回 200 + 空闲状态', status === 200 && body && body.status === 'idle', 'status=' + status)
-  route({ method: 'POST', url: '/mcmp-api/reset' }, { writeHead(c) { status = c }, end(b) { body = JSON.parse(b) } })
-  check('T15 POST /reset 空闲时返回 ok', status === 200 && body && body.ok === true, JSON.stringify(body))
-  const rAbort = h.byName('loopabort').handler()
-  check('T15 loopabort 无任务时提示', rAbort && rAbort.kind === 'error' && /没有运行中的流水线/.test(rAbort.text))
-  const rReset = h.byName('loopreset').handler()
-  check('T15 /loopreset 空闲可重置', rReset && rReset.kind === 'success' && /从头全新开始/.test(rReset.text), rReset && rReset.text)
+  const state = await api(h, 'GET', '/mcmp-api/state')
+  check('T15 GET /state 返回 200 + 空闲', state.status === 200 && state.body.status === 'idle', String(state.status))
+  const reset = await api(h, 'POST', '/mcmp-api/reset')
+  check('T15 POST /reset 空闲时返回 ok', reset.status === 200 && reset.body.ok === true)
+  const nf = await api(h, 'GET', '/mcmp-api/nope')
+  check('T15 未知路由返回 404', nf.status === 404)
+  const abort = h.byName('loopabort').handler()
+  check('T15 /loopabort 无任务时提示', abort.kind === 'error' && abort.text.includes('没有运行中的流水线'))
+  const rReset = await h.byName('loopreset').handler()
+  check('T15 /loopreset 空闲可重置', rReset.kind === 'success' && rReset.text.includes('从头开始'))
+  const status = h.byName('loopstatus').handler()
+  check('T15 /loopstatus 空闲提示', status.kind === 'success' && status.text.includes('流水线空闲'))
+  check('T15 注册了模型侧兜底提示', h.calls.sections.length === 1 && h.calls.sections[0].text.includes('/loopbegin'), 'sections=' + h.calls.sections.length)
 }
 
-console.log('== T16 --model 强制子任务模型路由 ==')
-{
-  const h = makeHarness({ events: [PROBLEM_EVENT], subagentBehavior: allPass })
-  const r = await run(h, '/loopbegin --model glm-vision/glm-4.7-Flash')
-  check('T16 启动成功', r && r.kind === 'success')
-  await sleep(80)
-  const ao1 = h.requests()[0] && h.requests()[0].agentOptions
-  check('T16 子任务 agentOptions=glm-vision/glm-4.7-Flash', ao1 && ao1.provider === 'glm-vision' && ao1.model === 'glm-4.7-Flash', JSON.stringify(ao1))
-  const h4 = makeHarness({ events: [PROBLEM_EVENT], subagentBehavior: allPass })
-  await run(h4, '/loopbegin')
-  await sleep(80)
-  const ao4 = h4.requests()[0] && h4.requests()[0].agentOptions
-  check('T16 无父模型选择时兜底 deepseek-v4-flash', ao4 && ao4.provider === 'deepseek-official' && ao4.model === 'deepseek-v4-flash', JSON.stringify(ao4))
-}
-
-console.log('== T17 中止在兜底定稿阶段也能生效(控制器登记) ==')
+console.log('== T16 兜底定稿阶段也能中止 ==')
 {
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    subagentBehavior: (i, req) => (i === 2 ? { text: 'paper', stopReason: 'completed', delay: 150 } : allPass(i, req)),
+    behavior: (i, req) => {
+      if (isExec(req) && execSub(req) === '0.1') return { text: 'x', stopReason: 'failed' }
+      if (isFinal(req)) return { text: 'paper', stopReason: 'completed', delay: 200 }
+      return allPass(i, req)
+    },
   })
-  await run(h, '/loopbegin')
-  h.calls.routes[0].handler({ method: 'POST', url: '/mcmp-api/abort' }, { writeHead() {}, end() {} })
-  await sleep(80)
-  const sigs = h.signals()
-  check('T17 兜底定稿子任务已启动(第 2 个 signal)', sigs.length >= 2, 'signals=' + sigs.length)
-  check('T17 兜底定稿使用独立的新控制器', sigs[1] !== sigs[0])
-  h.calls.routes[0].handler({ method: 'POST', url: '/mcmp-api/abort' }, { writeHead() {}, end() {} })
-  check('T17 第二次中止能 abort 兜底定稿的 signal', sigs[1] && sigs[1].aborted === true, 'sig2.aborted=' + (sigs[1] && sigs[1].aborted))
-  await sleep(250)
-  check('T17 run-end 为 cancelled', lastRunEnd(h).data.stopReason === 'cancelled', JSON.stringify(lastRunEnd(h).data))
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  const reached = await waitUntil(() => h.requests().some(isFinal), 3000)
+  check('T16 兜底定稿已启动', reached)
+  const finalIdx = h.requests().findIndex(isFinal)
+  await api(h, 'POST', '/mcmp-api/abort')
+  await settle(h, mark)
+  check('T16 兜底定稿的 signal 被中止', h.signals()[finalIdx] && h.signals()[finalIdx].aborted === true)
+  check('T16 run-end 为 cancelled', lastRunEnd(h).data.stopReason === 'cancelled', JSON.stringify(lastRunEnd(h).data))
 }
 
-console.log('== T18 上报完全缺失(无文件无状态行)→ 按 SUCCESS 交扫描复核 ==')
+console.log('== T17 上报缺失 → 按 SUCCESS 交扫描复核 ==')
 {
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    reportContent: null,
-    subagentBehavior: (i, req) => {
+    behavior: (i, req) => {
       if (isExec(req)) return { text: '工作完成(无状态行)', stopReason: 'completed' }
       if (isReview(req)) return { text: '决策: NO_ACTION', stopReason: 'completed' }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(120)
-  check('T18 评审决策 0 次(走扫描)', h.requests().filter((r) => isReview(r)).length === 0, 'reviews=' + h.requests().filter((r) => isReview(r)).length)
-  check('T18 扫描 22 次', h.requests().filter((r) => isScan(r)).length === 22, 'scans=' + h.requests().filter((r) => isScan(r)).length)
-  check('T18 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T17 评审 0 次', h.requests().filter(isReview).length === 0)
+  check('T17 扫描 22 次', h.requests().filter(isScan).length === 22)
+  check('T17 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
 }
 
-console.log('== T19 旧报告残留(agent_id 不匹配)→ 视为缺失,回退回复状态 ==')
+console.log('== T18 旧报告残留(agent_id 不匹配)→ 视为缺失 ==')
 {
-  // 报告恒为 0.1 的 NEEDS_REVIEW:仅 0.1 匹配走评审;其余子阶段 agent_id 不符 → 回退回复 SUCCESS → 扫描
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
     reportContent: 'agent_id: "0.1"\nstatus: "NEEDS_REVIEW"\nissues: []\n',
-    subagentBehavior: (i, req) => {
+    behavior: (i, req) => {
       if (isExec(req)) return { text: '上报状态: SUCCESS\n完成', stopReason: 'completed' }
       if (isReview(req)) return { text: '决策: NO_ACTION\n评级: P3', stopReason: 'completed' }
       return allPass(i, req)
     },
   })
-  await run(h, '/loopbegin')
-  await sleep(120)
-  check('T19 仅 0.1 走评审(1 次)', h.requests().filter((r) => isReview(r)).length === 1, 'reviews=' + h.requests().filter((r) => isReview(r)).length)
-  check('T19 其余 21 个子阶段走扫描', h.requests().filter((r) => isScan(r)).length === 21, 'scans=' + h.requests().filter((r) => isScan(r)).length)
-  check('T19 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T18 仅 0.1 走评审', h.requests().filter(isReview).length === 1, 'reviews=' + h.requests().filter(isReview).length)
+  check('T18 其余 21 个走扫描', h.requests().filter(isScan).length === 21)
 }
 
-console.log('== T20 --rollback-limit 参数化:上限=2 时锁定更快 + 参数校验 ==')
+console.log('== T19 --rollback-limit 参数化与校验 ==')
 {
-  // 上限 2:1.1 两次回滚后即 FORCED_FINAL;随后 1.2 再触发回滚请求 → 降级 P3 不再计数
   let reviews = 0
   const h = makeHarness({
-    events: [PROBLEM_EVENT],
-    subagentBehavior: (i, req) => {
+    behavior: (i, req) => {
       if (isExec(req) && (execSub(req) === '1.1' || execSub(req) === '1.2')) return { text: '上报状态: HAS_ISSUES\n持续问题', stopReason: 'completed' }
       if (isReview(req)) { reviews++; return { text: '决策: ROLLBACK\n评级: P1\n回滚目标: 阶段一', stopReason: 'completed' } }
       return allPass(i, req)
     },
   })
-  const r = await run(h, '/loopbegin --rollback-limit=2')
-  check('T20 启动成功', r && r.kind === 'success')
-  await sleep(200)
-  check('T20 评审 3 次(2 回滚 + 1 锁定后降级)', reviews === 3, 'reviews=' + reviews)
-  check('T20 回滚事件 2 次', countType(h, 'tool-workflow/rollback') === 2, 'rollback=' + countType(h, 'tool-workflow/rollback'))
-  let body = null
-  h.calls.routes[0].handler({ method: 'GET', url: '/mcmp-api/state' }, { writeHead() {}, end(b) { body = JSON.parse(b) } })
-  check('T20 快照:rollbackLimit=2 且 forcedFinal=true', body && body.supervisor.rollbackLimit === 2 && body.supervisor.forcedFinal === true && body.supervisor.rollbackCount === 2, body && JSON.stringify(body.supervisor))
-  check('T20 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
-  // 参数校验:越界值报错
-  const h2 = makeHarness({ events: [PROBLEM_EVENT], subagentBehavior: allPass })
-  const r2 = await run(h2, '/loopbegin --rollback-limit=0')
-  check('T20 --rollback-limit=0 被拒绝', r2 && r2.kind === 'error' && /1~99/.test(r2.text), r2 && r2.text)
-  const h3 = makeHarness({ events: [PROBLEM_EVENT], subagentBehavior: allPass })
-  const r3 = await run(h3, '/loopbegin --rollback-limit=100')
-  check('T20 --rollback-limit=100 被拒绝', r3 && r3.kind === 'error' && /1~99/.test(r3.text), r3 && r3.text)
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin --rollback-limit=2')
+  await settle(h, mark)
+  check('T19 评审 3 次(2 回滚 + 1 降级)', reviews === 3, 'reviews=' + reviews)
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T19 快照:rollbackLimit=2 且 forcedFinal', snap.body.supervisor.rollbackLimit === 2 && snap.body.supervisor.forcedFinal === true && snap.body.supervisor.rollbackCount === 2, JSON.stringify(snap.body.supervisor))
+  const bad1 = await start(makeHarness({ behavior: allPass }), '/loopbegin --rollback-limit=0')
+  const bad2 = await start(makeHarness({ behavior: allPass }), '/loopbegin --rollback-limit=100')
+  const bad3 = await start(makeHarness({ behavior: allPass }), '/loopbegin --rollback-limit=1.5')
+  const bad4 = await start(makeHarness({ behavior: allPass }), '/loopbegin --rollback-limit')
+  check('T19 越界/非整数/缺省值被拒绝', bad1.kind === 'error' && bad2.kind === 'error' && bad3.kind === 'error' && bad4.kind === 'error'
+    && bad1.text.includes('1~99') && bad2.text.includes('1~99') && bad3.text.includes('1~99') && bad4.text.includes('1~99'))
+}
+
+console.log('== T20 --fresh 忽略旧进度 ==')
+{
+  const h = makeHarness({ progress: 22, behavior: allPass })
+  const refused = await start(h, '/loopbegin')
+  check('T20 旧进度 22 时拒绝重复', refused.kind === 'error' && refused.text.includes('已完成全部 22'))
+  const mark = h.calls.appends.length
+  const fresh = await start(h, '/loopbegin --fresh')
+  check('T20 --fresh 从头开始', fresh.kind === 'success' && fresh.text.includes('全新运行'), fresh.text)
+  await settle(h, mark)
+  check('T20 完整跑 44 个子任务', h.requests().length === 44, 'requests=' + h.requests().length)
+}
+
+console.log('== T21 子智能体提供方选择与缺失提示 ==')
+{
+  const h = makeHarness({ providers: ['fork'], behavior: allPass })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await waitUntil(() => h.requests().length > 0)
+  check('T21 回退到 fork 提供方', h.requests()[0].provider === 'fork')
+  await settle(h, mark)
+
+  const none = makeHarness({ providers: [], behavior: allPass })
+  const r = await start(none, '/loopbegin')
+  check('T21 无提供方时启动即报错', r.kind === 'error' && r.text.includes('没有可用的子智能体提供方'), r.text)
+}
+
+console.log('== T22 赛题提取:从历史消息中取最后一条足够长的用户消息 ==')
+{
+  const history = Array.from({ length: 40 }, (_, i) => ({ role: 'user', content: [{ type: 'text', text: '闲聊 ' + i }] }))
+  let firstPrompt = ''
+  const h = makeHarness({
+    messages: [...history, PROBLEM_MESSAGE],
+    behavior: (i, req) => { if (i === 1) firstPrompt = req.prompt[0].text; return allPass(i, req) },
+  })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T22 提示词内嵌赛题原文', firstPrompt.includes('生产过程中的决策问题'))
+  check('T22 不把历史闲聊当赛题', !firstPrompt.includes('闲聊 0') && !firstPrompt.includes('闲聊 39'))
+}
+
+console.log('== T23 不再注册 session/event 触发器 ==')
+{
+  const h = makeHarness({})
+  check('T23 没有 session/event 全局监听', h.calls.listeners.length === 0, 'listeners=' + h.calls.listeners.length)
+}
+
+console.log('== T24 --from 相对路径按工作区解析 ==')
+{
+  const h = makeHarness({ behavior: allPass })
+  const mark = h.calls.appends.length
+  const r = await start(h, '/loopbegin --from 题目.txt')
+  check('T24 启动成功', r && r.kind === 'success')
+  await waitUntil(() => h.requests().length > 0)
+  check('T24 相对路径补全到工作区', h.requests()[0].prompt[0].text.includes('赛题原文文件: C:\\ws\\demo/题目.txt'))
+  await settle(h, mark)
+  const missing = await start(makeHarness({ behavior: allPass }), '/loopbegin --from')
+  check('T24 --from 缺路径时报错', missing.kind === 'error' && missing.text.includes('--from 需要指定赛题文件路径'))
+  const noPath = await start(makeHarness({ behavior: allPass }), '/loopbegin --from --fresh')
+  check('T24 --from 后跟参数时不把参数当路径', noPath.kind === 'error' && noPath.text.includes('--from 需要指定赛题文件路径'))
 }
 
 console.log(failures === 0 ? '\n全部通过 ✓' : '\n' + failures + ' 项失败 ✗')

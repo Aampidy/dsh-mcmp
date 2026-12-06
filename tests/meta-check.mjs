@@ -1,63 +1,72 @@
 /**
- * 展示元信息自检:按 DSH readPluginMeta 的读取路径校验本包能否被解析出
- * 标题/描述/图标。DSH 的读取器依赖 Node 内部 ESM loader(仅在其自身进程中可用),
- * 因此这里直接验证同一套解析前提:exports 子路径可解析 + JSON 结构符合约定。
+ * 展示与打包元信息自检:校验 locale 展示字段、图标、bundle 补丁与 npm 发布文件。
+ * 运行:node tests/meta-check.mjs
  */
-import { accessSync, constants, readFileSync } from 'node:fs'
-import { pathToFileURL, fileURLToPath } from 'node:url'
+import { readFileSync, statSync } from 'node:fs'
 
-const base = pathToFileURL(import.meta.filename).href
+const root = new URL('../', import.meta.url)
+const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'))
+const readJson = (name) => JSON.parse(readFileSync(new URL(name, root), 'utf8'))
 const ok = []
 const bad = []
+const check = (label, fn) => {
+  try { fn(); ok.push(label) } catch (err) { bad.push(label + ': ' + err.message) }
+}
 
-const check = (label, fn) => { try { fn(); ok.push(label) } catch (e) { bad.push(`${label}: ${e.message}`) } }
+const en = readJson('locale/en.json')
+const zh = readJson('locale/zh.json')
 
-// 1. readPluginMeta 会解析 `<pkg>/locale/en.json`,并扫描同一目录下的其它语言
-const enPath = fileURLToPath(import.meta.resolve('dsh-mcmp/locale/en.json', base))
-check('locale/en.json 可解析', () => accessSync(enPath, constants.R_OK))
-
-// 2. 语言文件名须匹配 /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/
-const langFile = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/
-const en = JSON.parse(readFileSync(enPath, 'utf8'))
-check('locale/en.json 含 meta.title', () => {
-  if (typeof en?.meta?.title !== 'string' || !en.meta.title.trim()) throw new Error('meta.title 缺失')
+check('locale/en.json 含 meta.title/description', () => {
+  if (typeof en.meta?.title !== 'string' || !en.meta.title.trim()) throw new Error('meta.title 缺失')
+  if (typeof en.meta?.description !== 'string' || !en.meta.description.trim()) throw new Error('meta.description 缺失')
 })
-check('locale/en.json 含 meta.description', () => {
-  if (typeof en?.meta?.description !== 'string' || !en.meta.description.trim()) throw new Error('meta.description 缺失')
+check('locale/zh.json 含 meta.title/description', () => {
+  if (typeof zh.meta?.title !== 'string' || !zh.meta.title.trim()) throw new Error('meta.title 缺失')
+  if (typeof zh.meta?.description !== 'string' || !zh.meta.description.trim()) throw new Error('meta.description 缺失')
 })
-check('语言文件名合法', () => {
-  if (!langFile.test('en') || !langFile.test('zh')) throw new Error('语言文件名不合法')
+check('包名与版本有效', () => {
+  if (pkg.name !== 'dsh-mcmp') throw new Error('包名应为 dsh-mcmp')
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(pkg.version)) throw new Error('版本号无效')
 })
-
-// 3. 中文词典可解析且字段齐全
-const zhPath = fileURLToPath(import.meta.resolve('dsh-mcmp/locale/zh.json', base))
-check('locale/zh.json 可解析', () => accessSync(zhPath, constants.R_OK))
-const zh = JSON.parse(readFileSync(zhPath, 'utf8'))
-check('locale/zh.json 字段齐全', () => {
-  if (typeof zh?.meta?.title !== 'string' || typeof zh?.meta?.description !== 'string') throw new Error('zh meta 不完整')
+check('声明 DSH 版本要求', () => {
+  if (typeof pkg.engines?.dsh !== 'string' || !pkg.engines.dsh.trim()) throw new Error('缺少 engines.dsh')
 })
-
-// 4. package.json 可解析,icon 为存在的相对路径且不超过 256 KiB
-const pkgPath = fileURLToPath(import.meta.resolve('dsh-mcmp/package.json', base))
-check('package.json 可解析', () => accessSync(pkgPath, constants.R_OK))
-const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
-const iconPath = pkg.icon ? fileURLToPath(new URL(pkg.icon, pathToFileURL(pkgPath))) : ''
-check('icon 存在且 <=256KiB', () => {
+check('bundle 补丁存在', () => {
+  if (!pkg.dsh?.bundle?.patch) throw new Error('缺少 dsh.bundle.patch')
+  statSync(new URL(pkg.dsh.bundle.patch, root))
+})
+check('Web 客户端声明完整', () => {
+  if (pkg.dsh?.client?.platform !== 'web') throw new Error('dsh.client.platform 应为 web')
+  if (pkg.dsh.client.immediately !== true) throw new Error('浮窗需要 immediately: true')
+  if (!Array.isArray(pkg.dsh.client.inject) || !pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-layout')) {
+    throw new Error('需要注入 @deepseek-ai/dsh-client-ui-layout(shell.overlay 的声明方)')
+  }
+})
+check('exports 暴露入口、客户端、locale 与 package.json', () => {
+  for (const key of ['.', './client', './package.json', './locale/*.json']) {
+    if (typeof pkg.exports?.[key] !== 'string') throw new Error('缺少 exports["' + key + '"]')
+  }
+  for (const key of ['.', './client']) statSync(new URL(pkg.exports[key], root))
+})
+check('发布文件清单齐全', () => {
+  for (const entry of ['lib', 'locale', 'cordis.patch.yml', 'icon.svg']) {
+    if (!Array.isArray(pkg.files) || !pkg.files.includes(entry)) throw new Error('files 缺少 ' + entry)
+  }
+})
+check('图标存在且不超过 256 KiB', () => {
   if (!pkg.icon) throw new Error('未声明 icon')
-  accessSync(iconPath, constants.R_OK)
-  if (readFileSync(iconPath).length > 256 * 1024) throw new Error('icon 超过 256 KiB')
+  const icon = new URL(pkg.icon, root)
+  const size = statSync(icon).size
+  if (size > 256 * 1024) throw new Error('icon 超过 256 KiB')
+  if (!readFileSync(icon, 'utf8').trimStart().startsWith('<svg')) throw new Error('icon 不是 SVG')
 })
-
-// 5. bundle 补丁可解析(readPluginMeta 与 profile 组合都会读它)
-check('cordis.patch.yml 可解析', () =>
-  accessSync(fileURLToPath(import.meta.resolve('dsh-mcmp/package.json', base)), constants.R_OK))
 
 console.log(`title(en)       = ${en.meta.title}`)
 console.log(`title(zh)       = ${zh.meta.title}`)
-console.log(`description(zh) = ${zh.meta.description}`)
-console.log(`icon            = ${pkg.icon}`)
+console.log(`version         = ${pkg.version}`)
+console.log(`engines.dsh     = ${pkg.engines.dsh}`)
 console.log('')
-for (const s of ok) console.log(`  PASS ${s}`)
-for (const s of bad) console.log(`  FAIL ${s}`)
-console.log(bad.length === 0 ? '\nMETA OK ✓' : `\nMETA FAIL ✗ (${bad.length})`)
+for (const line of ok) console.log('  PASS ' + line)
+for (const line of bad) console.log('  FAIL ' + line)
+console.log(bad.length === 0 ? '\nMETA OK ✓' : '\nMETA FAIL ✗ (' + bad.length + ')')
 process.exit(bad.length === 0 ? 0 : 1)
