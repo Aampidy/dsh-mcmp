@@ -4,13 +4,13 @@ DeepSeek Harness 的 Cordis 插件,做全国大学生数学建模竞赛的论文
 
 **不管跑成什么样,最后都会尝试落一份完整的 Markdown 论文:`Final_Paper.md`。**
 
-流程设计见 `ARCHITECTURE.md`,各子智能体的提示词模板见 `PROMPTS.md`(主循环按它逐段拼提示词)。
+流程设计见 `ARCHITECTURE.md`,提示词契约见 `PROMPTS.md`(完整提示词文本由 `lib/pipeline.js` 生成)。
 
 ## 安装
 
-要求 DSH **0.2.2-rc.5 起的 0.2.x**(`package.json` 的 `engines.dsh` 声明了这个兼容范围;0.2.0 的命令/子智能体接口不同,装上也跑不起来)。
+要求 DSH **0.2.2-rc.5 起的 0.2.x**(`package.json` 的 `engines.dsh` 声明了这个兼容范围;0.2.0 的命令/子智能体接口不同,装上也跑不起来)。会话需要可写工作区(`workspace-write` / `danger-full-access`),只读会话会被 `/loopbegin` 直接拒绝。
 
-> **从 3.1.x 升级**:旧版会把 `tool-workflow/substage-done`、`tool-workflow/rollback`、`tool-workflow/mcmp-reset` 写进会话日志;这些事件在当前 DSH 里没有声明,可能让旧会话无法重新打开。3.2.0 起不再写这些事件,旧会话打不开时请新建会话继续使用(工作区成果还在)。旧版的会话续跑记录也不再读取,新进度从工作区 `.mcmp-progress.json` 开始记。
+> **从 3.1.x 升级**:旧版会把 `tool-workflow/substage-done`、`tool-workflow/rollback`、`tool-workflow/mcmp-reset` 写进会话日志;这些事件在当前 DSH 里没有声明,可能让旧会话无法重新打开。3.2.x 起不再写这些事件,旧会话打不开时请新建会话继续使用(工作区成果还在)。旧版的会话续跑记录也不再读取,新进度从工作区 `.mcmp-progress.json` 开始记。
 
 ### 桌面版(推荐)
 
@@ -82,11 +82,11 @@ dsh plugin --profile web add link:D:\WorkProjects\dsh-plugins\dsh-mcmp
 
 每个子阶段完成后,执行 Agent 会按同一套六维度标准(逻辑自洽性、模型合理性、数据敏感性、视觉合理性、规范符合性、教训对照)先自检,写一份 `_report.yaml`;中控台看报告决定是走扫描验证还是走评审决策。
 
-中控台是唯一的评级机构。P0/P1/P2 顺着 `DEPENDENCIES` 找到根源阶段做阶段级回滚:产出物理移进 `deprecated/`,索引状态置 `OBSOLETE`,教训写进 `ROLLBACK_LESSONS.yaml`,然后重跑。P3 直接定点改,最多 3 行代码、1 个句子或 3 个参数。同一阶段回滚到上限次数就锁成 `FORCED_FINAL` 并通知人工,剩下的问题降级按 P3 处理——这条兜底是为了保证论文一定出得来。
+中控台是唯一的评级机构。P0/P1/P2 顺着 `DEPENDENCIES` 找到根源阶段做阶段级回滚:产出物理移进 `deprecated/`,索引状态置 `OBSOLETE`,教训写进 `ROLLBACK_LESSONS.yaml`,然后重跑。P3 直接定点改,最多 3 行代码、1 个句子或 3 个参数。同一阶段回滚到上限次数就锁成 `FORCED_FINAL` 并通知人工,剩下的问题降级按 P3 处理——这条兜底是为了尽量保证论文出得来。
 
 涉及到图表或视觉判断的子阶段会由子智能体按自己的工具列表调用视觉模块:先让它把图表描述清楚,再对描述做一轮系统性质疑。视觉模块用不了就在产出和 `_report.yaml` 里标「待人工确认」。宿主不再探测有没有识图插件。
 
-执行失败和回滚不是一回事。失败(比如子智能体调用出错)按 5s/10s/20s 退避重试 3 次,仍然失败就停下来等人工,不占回滚计数,记录写进 `transactions.log`。
+执行失败和回滚不是一回事。失败(比如子智能体调用出错)按 5s/10s/20s 退避重试 3 次,仍然失败就停下来等人工,不占回滚计数,记录写进 `transactions.log`。4.3 和兜底定稿都会校验 `Final_Paper.md` 是否真的落盘,报告完成但文件不存在会判为失败。
 
 ## 断点续跑
 
@@ -121,52 +121,33 @@ dsh plugin --profile web add link:D:\WorkProjects\dsh-plugins\dsh-mcmp
 
 ## 架构
 
-```
-用户输入 /loopbegin
-   │  DSH 命令系统(commands)
-   ▼
-程序入口模块 lib/index.js
-   ├─ 解析参数(--rollback-limit/--fresh/--model/--from)与赛题
-   ├─ 模型选择:父对话当前选择 / --model 覆盖
-   └─ 注册 /mcmp-api 面板路由
-   ▼
-论文写作主循环模块 lib/pipeline.js
-   ├─ 五阶段 × 22 子阶段,逐个启动执行 Agent(提示词由 PROMPTS.md 拼出)
-   ├─ 中控台·扫描验证模块:收到 SUCCESS 上报后按六维度扫描
-   ├─ 中控台·评审决策模块:P0-P3 评级、根源定位、回滚裁定、P3 定点修改
-   ├─ 回滚计数器、阶段级删除调度、强制锁定、重跑、工作区进度文件
-   ├─ 执行失败重试(3 次指数退避)+ transactions.log
-   └─ 兜底定稿:不论成败补一版 Final_Paper.md
-   ▼
-显示界面模块 lib/client.js(标准 __ModuleLoader__ bundle)
-   ├─ shell.overlay 浮窗,每 1.2s 拉一次 /mcmp-api/state
-   └─ 阶段打点/子阶段/中控台模块/回滚计数/评级/强制锁定提示/日志/文件/中止与重置
-```
+`/loopbegin` → `lib/index.js`(命令、参数、赛题、模型选择、`/mcmp-api`)→ `lib/pipeline.js`(五阶段、中控台、回滚、进度、兜底)→ `lib/client.js`(浮窗)。
 
-浮窗的数据和按钮走 `/mcmp-api/{state,abort,reset}`,这三个路由由入口模块注册并转发给主循环。
+完整设计见 `ARCHITECTURE.md`;提示词契约见 `PROMPTS.md`。
 
 ## 文件说明
 
-仓库根目录就是插件包本体。发到 npm 的内容是 `lib/`、`locale/`、`cordis.patch.yml`、`icon.svg` 和 `package.json`,`tests/` 不随包发布。
+仓库根目录就是插件包本体。发到 npm 的内容是 `lib/`、`locale/`、`cordis.patch.yml`、`icon.svg` 和 `package.json`(README/LICENSE 由 npm 自动带上);`tests/` 不随包发布。
 
 | 文件 | 内容 |
 | --- | --- |
 | `package.json` | 包清单:`dsh.bundle` 与 `dsh.client` 声明、`engines.dsh`、`exports` 入口(`.` 给 Host,`./client` 给面板 bundle,`./locale/*.json` 给展示元信息) |
 | `cordis.patch.yml` | bundle 补丁,安装时自动插入插件行(`insert: mcmp`) |
-| `ARCHITECTURE.md` | 流程架构设计书:中控台两个模块、五阶段、评级与回滚机制、教训和索引的约束 |
-| `PROMPTS.md` | 提示词模板:执行 Agent、扫描验证模块、评审决策模块 |
+| `ARCHITECTURE.md` | 流程架构:五阶段、中控台、评级与回滚、文件状态、宿主实现与限制 |
+| `PROMPTS.md` | 提示词契约:组装顺序、六维度、上报/回复协议、兜底定稿要求 |
 | `lib/index.js` | 入口模块:斜杠命令、参数解析、赛题提取、模型选择、`/mcmp-api` 面板路由 |
 | `lib/pipeline.js` | 主循环:阶段元数据与提示词构造、扫描与评审调度、回滚与锁定、工作区进度、进度快照、中止与重置 |
 | `lib/client.js` | 浮窗面板:轮询、显示与交互 |
 | `locale/en.json`、`locale/zh.json` | 插件列表里的标题与描述,按界面语言取用 |
 | `icon.svg` | 插件列表卡片的图标 |
-| `tests/smoke.mjs` | 冒烟测试:伪造 Cordis ctx 按当前 DSH 接口(会话走 `deriveMessages()`、子智能体走 `startActivation`)驱动插件,覆盖启动与事件合法性、扫描评审、回滚与强制锁定、P3 定点修改、失败重试、工作区断点续跑与 `--fresh`、重置、中止、兜底定稿、`--from`、赛题提取、模型路由、API 路由。`node tests/smoke.mjs` |
+| `tests/smoke.mjs` | 冒烟测试:伪造 Cordis ctx 按当前 DSH 接口(会话走 `deriveMessages()`、子智能体走 `startActivation`)驱动插件,覆盖启动与事件合法性、扫描评审、回滚与强制锁定、P3 定点修改、失败重试、工作区断点续跑与 `--fresh`、重置、中止、兜底定稿、论文落盘校验、`--from`、赛题提取、模型路由、只读拦截、沙箱策略、API 路由。`node tests/smoke.mjs` |
 | `tests/meta-check.mjs` | 展示与打包元信息自检:locale 字段、图标、bundle 补丁、`engines.dsh`、`exports` 与发布文件清单。`node tests/meta-check.mjs` |
 
 ## 已知限制
 
 - 只认 `/loopbegin` 斜杠命令;在消息正文里提一句 `/loopbegin` 不会触发。
 - 子智能体需要 `spawn` 或 `fork` 提供方;两者都没有时 `/loopbegin` 会直接报错。
+- 回滚计数与 `FORCED_FINAL` 锁定不跨应用重启持久化,重启后计数从 0 开始。
 - 断点进度按工作区共享,不按会话隔离;两个会话同时跑同一工作区会互相覆盖进度文件。
 - 浮窗只在 Web GUI 中出现;CLI/TUI 环境仍可用命令和 `/loopstatus`,但没有浮窗。
 - 浮窗文案目前是中文,未接入 Client 多语言字典。

@@ -29,8 +29,8 @@ const ALLOWED_EVENTS = new Set([
   'tool-workflow/run-end',
 ])
 
-function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers = ['spawn'], behavior, defaultModel, reportContent = null, retryMs = [1, 1, 1] } = {}) {
-  const calls = { commands: [], routes: [], sections: [], listeners: [], appends: [], fsWrites: [], fsDeletes: [] }
+function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers = ['spawn'], behavior, defaultModel, reportContent = null, retryMs = [1, 1, 1], sandboxPolicy, sandboxMode = 'workspace-write', finalPaperMissing = false, noFs = false, denyProgressClear = false } = {}) {
+  const calls = { commands: [], routes: [], sections: [], listeners: [], appends: [], fsWrites: [], fsDeletes: [], fsDeletePolicies: [], sandboxResolves: 0 }
   const requests = []
   const signals = []
   const files = new Map()
@@ -87,22 +87,29 @@ function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers 
   }
 
   const fs = {
-    async resolve(p) { return { path: String(p) } },
+    async resolve(p) { return { path: String(p), displayPath: String(p) } },
     async readText(target) {
       if (files.has(target.path)) return files.get(target.path)
       if (String(target.path).includes('_report.yaml') && reportContent !== null) return reportContent
       throw new Error('ENOENT')
     },
-    async writeText(target, content) {
+    async writeText(target, content, expected, signal, policy) {
+      if (denyProgressClear && String(target.path).endsWith('.mcmp-progress.json')) throw new Error('denied')
       files.set(target.path, content)
-      calls.fsWrites.push({ path: target.path, content })
+      calls.fsWrites.push({ path: target.path, content, policy })
     },
-    async deleteFile(target) {
+    async deleteFile(target, expected, signal, policy) {
+      if (denyProgressClear && String(target.path).endsWith('.mcmp-progress.json')) throw new Error('denied')
       calls.fsDeletes.push(target.path)
+      calls.fsDeletePolicies.push(policy)
       files.delete(target.path)
     },
     async listDir() { return [] },
-    async stat() { return { type: 'file' } },
+    async stat(target) {
+      if (finalPaperMissing && String(target.path).endsWith('Final_Paper.md')) return undefined
+      if (String(target.path).endsWith('.mcmp-progress.json') && !files.has(target.path)) return undefined
+      return { type: 'file' }
+    },
   }
 
   const ctx = {
@@ -112,8 +119,14 @@ function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers 
         case 'subagents': return subagents
         case 'systemPrompt': return { section(section) { calls.sections.push(section); return () => {} } }
         case 'webServer': return { register(route) { calls.routes.push(route); return () => {} } }
-        case 'fs': return fs
+        case 'fs': return noFs ? undefined : fs
         case 'agentDefaultModel': return defaultModel === undefined ? undefined : { currentSelection: () => defaultModel }
+        case 'sandboxPolicy': return sandboxPolicy === undefined ? undefined : {
+          resolve(request = {}) {
+            calls.sandboxResolves += 1
+            return { mode: sandboxMode, workspaceRoot: 'C:\\ws\\demo', sessionId: request.session && request.session.id }
+          },
+        }
         case 'mcmpRetryBackoffMs': return retryMs
         default: return undefined
       }
@@ -451,6 +464,15 @@ console.log('== T14 子任务模型路由 ==')
 
   const badModel = await start(makeHarness({ behavior: allPass }), '/loopbegin --model --provider glm')
   check('T14 --model 缺值时报错', badModel.kind === 'error' && badModel.text.includes('--model 需要写成'))
+
+  const h4 = makeHarness({ behavior: allPass })
+  const mark4 = h4.calls.appends.length
+  await start(h4, '/loopbegin --provider open-router --model meta-llama/Llama-3')
+  await waitUntil(() => h4.requests().length > 0)
+  check('T14 显式 --provider 优先,模型名可带斜杠',
+    h4.requests()[0].agentOptions.provider === 'open-router' && h4.requests()[0].agentOptions.model === 'meta-llama/Llama-3',
+    JSON.stringify(h4.requests()[0].agentOptions))
+  await settle(h4, mark4)
 }
 
 console.log('== T15 命令与 API 路由 ==')
@@ -609,6 +631,63 @@ console.log('== T24 --from 相对路径按工作区解析 ==')
   check('T24 --from 缺路径时报错', missing.kind === 'error' && missing.text.includes('--from 需要指定赛题文件路径'))
   const noPath = await start(makeHarness({ behavior: allPass }), '/loopbegin --from --fresh')
   check('T24 --from 后跟参数时不把参数当路径', noPath.kind === 'error' && noPath.text.includes('--from 需要指定赛题文件路径'))
+}
+
+console.log('== T25 宿主 fs 写入带上当前会话的沙箱策略 ==')
+{
+  const h = makeHarness({ sandboxPolicy: {}, behavior: allPass })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T25 进度/事务写入携带 workspace-write 策略',
+    h.calls.fsWrites.some((w) => w.policy && w.policy.mode === 'workspace-write' && w.policy.sessionId === 's-test'),
+    JSON.stringify(h.calls.fsWrites.map((w) => w.policy && w.policy.mode)))
+  check('T25 策略按会话解析一次', h.calls.sandboxResolves === 1, 'resolves=' + h.calls.sandboxResolves)
+  await api(h, 'POST', '/mcmp-api/reset')
+  check('T25 重置删除进度也携带策略', h.calls.fsDeletePolicies.some((p) => p && p.mode === 'workspace-write'))
+}
+
+console.log('== T26 4.3/兜底定稿报告成功但没有 Final_Paper.md → 判为失败 ==')
+{
+  const h = makeHarness({ finalPaperMissing: true, behavior: allPass })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T26 4.3 后补跑兜底定稿(45 个子任务)', h.requests().length === 45, 'requests=' + h.requests().length)
+  check('T26 未产出论文时 run-end 为 error', lastRunEnd(h).data.stopReason === 'error', JSON.stringify(lastRunEnd(h).data))
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T26 快照错误说明未产出 Final_Paper.md', snap.body.error.includes('Final_Paper.md'), snap.body.error)
+}
+
+console.log('== T27 没有宿主 fs 时不误判论文缺失 ==')
+{
+  const h = makeHarness({ noFs: true, behavior: allPass })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  check('T27 fs 缺失时仍跑满 44 个子任务', h.requests().length === 44, 'requests=' + h.requests().length)
+  check('T27 fs 缺失时 run-end completed', lastRunEnd(h).data.stopReason === 'completed', JSON.stringify(lastRunEnd(h).data))
+}
+
+console.log('== T28 只读会话拒绝启动 ==')
+{
+  const h = makeHarness({ sandboxPolicy: {}, sandboxMode: 'read-only', behavior: allPass })
+  const r = await start(h, '/loopbegin')
+  check('T28 只读模式直接报错', r.kind === 'error' && r.text.includes('只读模式'), r.text)
+  check('T28 不启动任何子任务', h.requests().length === 0)
+}
+
+console.log('== T29 进度文件清不掉时重置失败并保留状态 ==')
+{
+  const h = makeHarness({ progress: 5, denyProgressClear: true, behavior: allPass })
+  const mark = h.calls.appends.length
+  await start(h, '/loopbegin')
+  await settle(h, mark)
+  const reset = await api(h, 'POST', '/mcmp-api/reset')
+  check('T29 重置返回失败', reset.body.ok === false && reset.body.reason.includes('没能清空'), JSON.stringify(reset.body))
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T29 状态保留,便于切到可写后重试', snap.body.status === 'completed', snap.body.status)
+  check('T29 进度文件仍在', h.files.has(h.progressPath))
 }
 
 console.log(failures === 0 ? '\n全部通过 ✓' : '\n' + failures + ' 项失败 ✗')
