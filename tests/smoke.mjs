@@ -39,12 +39,12 @@ const ALLOWED_EVENTS = new Set([
   'tool-workflow/run-end',
 ])
 
-function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers = ['spawn'], behavior, defaultModel, reportContent = null, retryMs = [1, 1, 1], sandboxPolicy, sandboxMode = 'workspace-write', finalPaperMissing = false, noFs = false, denyProgressClear = false, noAttachments = false, noTools = false, config, noConfigEditor = false, noFiber = false } = {}) {
+function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers = ['spawn'], behavior, defaultModel, reportContent = null, retryMs = [1, 1, 1], sandboxPolicy, sandboxMode = 'workspace-write', finalPaperMissing = false, noFs = false, denyProgressClear = false, noAttachments = false, noTools = false, config, noConfigEditor = false, noFiber = false, noConnection = false } = {}) {
   const calls = { commands: [], routes: [], sections: [], listeners: [], appends: [], fsWrites: [], fsDeletes: [], fsDeletePolicies: [], sandboxResolves: 0, tools: [], configEdits: [] }
   const requests = []
   const signals = []
   const files = new Map()
-  const wsDir = 'C:\\ws\\demo/数学建模流水线'
+  const wsDir = 'C:\\ws\\demo\\数学建模流水线'
   const progressPath = wsDir + '/.mcmp-progress.json'
   if (progress !== null) files.set(progressPath, JSON.stringify({ done: progress }))
 
@@ -100,7 +100,9 @@ function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers 
     async resolve(p) { return { path: String(p), displayPath: String(p) } },
     async readText(target) {
       if (files.has(target.path)) return files.get(target.path)
-      if (String(target.path).includes('_report.yaml') && reportContent !== null) return reportContent
+      if (String(target.path).includes('_report.yaml') && reportContent !== null) {
+        return typeof reportContent === 'function' ? reportContent(String(target.path)) : reportContent
+      }
       throw new Error('ENOENT')
     },
     async writeText(target, content, expected, signal, policy) {
@@ -149,6 +151,9 @@ function makeHarness({ messages = [PROBLEM_MESSAGE], progress = null, providers 
           },
         }
         case 'mcmpRetryBackoffMs': return retryMs
+        case 'connection': return noConnection ? undefined : {
+          requestRejection() { return undefined },
+        }
         default: return undefined
       }
     },
@@ -395,9 +400,11 @@ console.log('== T8 运行中中止 → cancelled + 兜底定稿 ==')
 
 console.log('== T9 _report.yaml 优先于回复文本 ==')
 {
+  let reportSub = ''
   const h = makeHarness({
-    reportContent: 'status: "NEEDS_REVIEW"\nissues: []\n',
+    reportContent: () => 'agent_id: "' + reportSub + '"\nstatus: "NEEDS_REVIEW"\nissues: []\n',
     behavior: (i, req) => {
+      if (isExec(req)) reportSub = execSub(req)
       if (isExec(req)) return { text: '上报状态: SUCCESS\n回复说成功', stopReason: 'completed' }
       if (isReview(req)) return { text: '决策: NO_ACTION\n评级: P3', stopReason: 'completed' }
       return allPass(i, req)
@@ -465,8 +472,8 @@ console.log('== T13 五阶段提示词:六维度、教训/索引、视觉自检 
   const text = exec13 ? exec13.prompt[0].text : ''
   check('T13 1.3 提示词含六维度标准', text.includes('教训对照') && text.includes('视觉合理性'))
   check('T13 1.3 提示词含教训/索引必读', text.includes('ROLLBACK_LESSONS.yaml') && text.includes('FILE_INDEX.yaml'))
-  check('T13 1.3 提示词要求必须调用视觉模块', text.includes('【必须】按3.3两阶段流程调用视觉模块审阅'))
-  check('T13 1.3 提示词以子智能体自身工具为准', text.includes('以你自己的工具列表为准') && !text.includes('vision_describe'))
+  check('T13 1.3 提示词要求必须审阅图表', text.includes('【视觉要求】') && text.includes('两阶段流程'))
+  check('T13 视觉模块不可用时标记待确认', text.includes('视觉模块不可用时') && text.includes('待人工确认'))
   check('T13 执行提示词要求 _report.yaml 与首行协议', text.includes('_report.yaml') && text.includes('上报状态: SUCCESS|HAS_ISSUES|NEEDS_REVIEW'))
 }
 
@@ -517,7 +524,7 @@ console.log('== T15 命令与 API 路由 ==')
   check('T15 未知路由返回 404', nf.status === 404)
   const abort = h.byName('loopabort').handler()
   check('T15 /loopabort 无任务时提示', abort.kind === 'error' && abort.text.includes('没有运行中的流水线'))
-  const rReset = await h.byName('loopreset').handler()
+  const rReset = await h.byName('loopreset').handler({ agent: h.agent })
   check('T15 /loopreset 空闲可重置', rReset.kind === 'success' && rReset.text.includes('从头开始'))
   const status = h.byName('loopstatus').handler()
   check('T15 /loopstatus 空闲提示', status.kind === 'success' && status.text.includes('流水线空闲'))
@@ -561,7 +568,7 @@ console.log('== T17 上报缺失 → 按 SUCCESS 交扫描复核 ==')
   check('T17 run-end completed', lastRunEnd(h).data.stopReason === 'completed')
 }
 
-console.log('== T18 旧报告残留(agent_id 不匹配)→ 视为缺失 ==')
+console.log('== T18 旧报告残留(agent_id 不匹配)→ 暂停流水线 ==')
 {
   const h = makeHarness({
     reportContent: 'agent_id: "0.1"\nstatus: "NEEDS_REVIEW"\nissues: []\n',
@@ -575,7 +582,9 @@ console.log('== T18 旧报告残留(agent_id 不匹配)→ 视为缺失 ==')
   await start(h, '/loopbegin')
   await settle(h, mark)
   check('T18 仅 0.1 走评审', h.requests().filter(isReview).length === 1, 'reviews=' + h.requests().filter(isReview).length)
-  check('T18 其余 21 个走扫描', h.requests().filter(isScan).length === 21)
+  check('T18 不匹配报告使流水线暂停', lastRunEnd(h).data.stopReason === 'error', JSON.stringify(lastRunEnd(h).data))
+  check('T18 后续子阶段不再扫描', h.requests().filter(isScan).length === 0)
+  check('T18 兜底定稿执行一次', h.requests().filter(isFinal).length === 1)
 }
 
 console.log('== T19 --rollback-limit 参数化与校验 ==')
@@ -690,14 +699,16 @@ console.log('== T26 4.3/兜底定稿报告成功但没有 Final_Paper.md → 判
   check('T26 快照错误说明未产出 Final_Paper.md', snap.body.error.includes('Final_Paper.md'), snap.body.error)
 }
 
-console.log('== T27 没有宿主 fs 时不误判论文缺失 ==')
+console.log('== T27 没有宿主 fs 时标记无法核验 ==')
 {
   const h = makeHarness({ noFs: true, behavior: allPass })
   const mark = h.calls.appends.length
   await start(h, '/loopbegin')
   await settle(h, mark)
   check('T27 fs 缺失时仍跑满 44 个子任务', h.requests().length === 44, 'requests=' + h.requests().length)
-  check('T27 fs 缺失时 run-end completed', lastRunEnd(h).data.stopReason === 'completed', JSON.stringify(lastRunEnd(h).data))
+  check('T27 fs 缺失时 run-end error', lastRunEnd(h).data.stopReason === 'error', JSON.stringify(lastRunEnd(h).data))
+  const snap = await api(h, 'GET', '/mcmp-api/state')
+  check('T27 快照标记无法核验', snap.body.error.includes('无法核验'), snap.body.error)
 }
 
 console.log('== T28 只读会话拒绝启动 ==')
@@ -923,6 +934,13 @@ console.log('== T44 客户端注册插件页配置槽 ==')
     if (previousWindow === undefined) delete globalThis.window
     else globalThis.window = previousWindow
   }
+}
+
+console.log('== T45 没有认证能力时 API 拒绝访问 ==')
+{
+  const h = makeHarness({ noConnection: true })
+  const state = await api(h, 'GET', '/mcmp-api/state')
+  check('T45 无 peer/connection 时返回 503', state.status === 503, String(state.status))
 }
 
 console.log(failures === 0 ? '\n全部通过 ✓' : '\n' + failures + ' 项失败 ✗')

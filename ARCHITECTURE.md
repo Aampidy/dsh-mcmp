@@ -36,7 +36,7 @@
 → P3:中控台定点修改 → 继续
 ```
 
-4.3 完成后宿主校验 `Final_Paper.md` 是否存在;执行失败、中止或 4.3 未产出时,启动一次兜底定稿,由独立子智能体仅凭现有材料补出完整论文。
+4.3 完成后,宿主通过文件服务核验 `Final_Paper.md`:确认缺失时启动兜底定稿;无法核验时明确标记未确认,不报告为已落盘。执行失败或中止时也会尝试兜底定稿。
 
 ## 3. 中控台
 
@@ -97,7 +97,7 @@ issues:
     impact: "影响范围"
 ```
 
-无问题时 `issues: []`。读取时校验 `agent_id` 与当前子阶段一致,防止误读上一子阶段的旧报告。
+无问题时 `issues: []`。报告必须包含与当前子阶段一致的 `agent_id` 和有效 `status`;缺失或不匹配时暂停流水线。文件不可读取时才回退到 Agent 回复首行。
 
 **机器可读首行**(文件读取失败时兜底):
 
@@ -161,6 +161,7 @@ issues:
 | `autoStart` | true | 控制系统提示与工具描述:关闭后 agent 先询问再启动;直接发 `/loopbegin` 不受影响 |
 | `provider` + `model` | 空 | 子任务默认模型;`--model` 优先;留空跟随当前对话选择 |
 
+- 所有 `/mcmp-api` 路由都要求认证:WebServer 提供 `auth` 保护时由它处理,否则使用 `connection.requestRejection()`;两者都不可用时拒绝请求。
 - GET 返回规范化后的配置、`canSave` 和 `running`;POST 校验后调用 `ctx.configEditor.edit(ctx.fiber.entry, ...)` 写入当前 profile 的插件行。
 - 写入是完整配置覆盖,保留行内其他字段;保存后插件重载,因此流水线运行中返回 409,拒绝保存。
 - 配置模型不带推理强度;需要推理强度时仍由当前对话选择提供。
@@ -190,7 +191,7 @@ issues:
 
 **进度与沙箱**
 
-- `writeProgress` / `clearProgress` / `txLog` 会把当前会话的 `sandboxPolicy` 传给宿主 fs;没有策略时使用部署默认值。
+- `writeProgress` / `clearProgress` / `txLog` 会把当前会话的 `sandboxPolicy` 传给宿主 fs;没有策略时使用部署默认值。`/loopreset` 按命令所在会话的工作区定位进度文件,无法确定目录时拒绝重置。
 - 会话为 `read-only` 时 `mcmp_start` / `/loopbegin` 直接拒绝,提示切到 `workspace-write` / `danger-full-access`。
 - 进度按工作区共享,不按会话隔离。
 
@@ -198,7 +199,7 @@ issues:
 
 - 执行失败:初始 1 次 + 重试 3 次,退避 5s/10s/20s;全失败暂停人工介入,不占回滚计数,写 `transactions.log`。
 - 中止:当前子任务结束后停止;保留已有成果,仍尝试一次兜底定稿。
-- 兜底定稿后校验 `Final_Paper.md`;报告完成但文件不存在时判为失败。
+- 文件服务确认 `Final_Paper.md` 缺失时启动兜底定稿;无法访问或没有文件服务时记录“无法核验”,不伪报文件存在。
 
 ## 7. 已知限制
 
