@@ -1,6 +1,6 @@
 # 提示词契约
 
-> 对齐 dsh-mcmp 3.4.0。完整提示词文本由 `lib/pipeline.js` 的 `buildExecPrompt` / `buildScanPrompt` / `buildReviewPrompt` / `buildFinalizePrompt` 生成;本文件只固定角色边界、上报格式和机器可读协议,避免文档与代码各写一份后漂移。
+> 对齐 dsh-mcmp 3.4.1。完整提示词文本由 `lib/pipeline.js` 的 `buildExecPrompt` / `buildScanPrompt` / `buildReviewPrompt` / `buildFinalizePrompt` 生成;本文件只固定角色边界、上报格式和机器可读协议,避免文档与代码各写一份后漂移。
 
 ## 1. 执行 Agent 提示词组装顺序
 
